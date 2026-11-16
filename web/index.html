@@ -1,56 +1,171 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>HF Dataset Discovery</title>
+    <title>Dataset Discovery Workspace · Hugging Face</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@500&display=swap"
+      rel="stylesheet"
+    />
     <link rel="stylesheet" href="/static/styles.css" />
+    <script>
+      (function () {
+        var key = "hf_workspace_theme";
+        var t = localStorage.getItem(key);
+        if (t !== "light" && t !== "dark") {
+          t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        }
+        document.documentElement.setAttribute("data-theme", t);
+      })();
+    </script>
   </head>
   <body>
     <div class="app">
-      <header class="header">
-        <h1>HF Dataset Discovery</h1>
-        <p class="subtitle">
-          Chat with the catalog (Postgres + Chroma + LangGraph). Metadata only — not file downloads.
-        </p>
-        <p id="status" class="status" aria-live="polite">Checking backend…</p>
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">◆</span>
+          <div>
+            <h1>Dataset Discovery</h1>
+            <p class="brand-tag">Research workspace · metadata catalog</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button type="button" id="theme-toggle" class="btn ghost sm" aria-label="Toggle light or dark theme">
+            Theme
+          </button>
+          <span id="status" class="pill" aria-live="polite">Connecting…</span>
+          <button type="button" id="shortlist-btn" class="btn ghost">
+            Shortlist <span id="shortlist-count" class="badge">0</span>
+          </button>
+        </div>
       </header>
 
-      <div class="layout">
-        <main class="chat-panel">
-          <div id="messages" class="messages" role="log" aria-live="polite"></div>
-          <form id="chat-form" class="chat-form">
-            <textarea
-              id="message-input"
-              rows="2"
-              placeholder="Ask for datasets, e.g. medical imaging or salary data in Canada…"
-              required
-            ></textarea>
-            <div class="form-row">
-              <label class="top-k">
-                Top-k
-                <input id="top-k" type="number" min="1" max="20" value="8" />
-              </label>
-              <button type="submit" id="send-btn">Send</button>
-            </div>
-          </form>
-        </main>
+      <section class="hero panel panel--search" aria-label="Dataset search">
+        <span class="section-kicker hero-kicker">Step 1 · Search</span>
+        <div class="hero-banner">
+          <div class="hero-copy">
+            <p class="hero-eyebrow">Hugging Face metadata · semantic discovery</p>
+            <p class="hero-lead">Find datasets by meaning, filter candidates, compare with AI guidance.</p>
+          </div>
+          <div class="hero-stats" aria-hidden="true">
+            <div class="stat"><span class="stat-n">438k+</span><span class="stat-l">indexed</span></div>
+            <div class="stat"><span class="stat-n">MiniLM</span><span class="stat-l">embeddings</span></div>
+          </div>
+        </div>
+        <form id="search-form" class="hero-search">
+          <label class="sr-only" for="search-query">Search datasets</label>
+          <div class="search-field-wrap">
+            <span class="search-icon" aria-hidden="true">⌕</span>
+            <input
+              id="search-query"
+              type="search"
+              autocomplete="off"
+              placeholder="e.g. healthcare classification, speech recognition English, tabular finance…"
+            />
+          </div>
+          <button type="submit" id="search-btn" class="btn primary">Search catalog</button>
+        </form>
+        <p class="hero-hint">Semantic search over ~438k Hugging Face dataset descriptions (Chroma + MiniLM). No file downloads.</p>
+        <div id="suggestions" class="chips" aria-label="Suggested searches"></div>
 
-        <aside class="hits-panel" aria-label="Retrieved datasets">
-          <h2>Last retrieval</h2>
-          <div id="hits-list" class="hits-list"></div>
-        </aside>
+        <div class="filter-bar" aria-label="Filters">
+          <label class="filter">
+            Min downloads
+            <input id="filter-downloads" type="number" min="0" step="1000" placeholder="0" />
+          </label>
+          <label class="filter">
+            License contains
+            <input id="filter-license" type="text" placeholder="e.g. apache, cc-by" />
+          </label>
+          <label class="filter">
+            Max shown
+            <input id="top-k" type="number" min="1" max="20" value="12" title="Limits cards shown (re-run search to fetch more from the catalog)" />
+          </label>
+          <button type="button" id="clear-filters" class="btn ghost sm">Clear filters</button>
+        </div>
+      </section>
+
+      <div id="pipeline" class="pipeline hidden" aria-live="polite">
+        <span class="pipe-step" data-step="plan">Planning</span>
+        <span class="pipe-step" data-step="retrieve">Retrieving</span>
+        <span class="pipe-step" data-step="answer">Summarizing</span>
       </div>
 
-      <section class="search-panel">
-        <h2>Quick search (no OpenAI)</h2>
-        <form id="search-form" class="search-form">
-          <input id="search-query" type="text" placeholder="Semantic search query" required />
-          <button type="submit">Search</button>
+      <div class="workspace">
+        <main class="results-pane panel">
+          <div class="results-header section-head">
+            <div>
+              <span class="section-kicker">Step 2</span>
+              <h2 id="results-title">Results</h2>
+            </div>
+            <p id="results-sub" class="muted section-sub">Run a search or use the assistant to populate this grid.</p>
+          </div>
+          <div id="results-grid" class="results-grid" role="list"></div>
+          <p id="results-empty" class="empty-state">
+            Try a suggested query above, or chat in the panel on the right.
+          </p>
+        </main>
+
+        <section class="assistant-section panel panel--chat" aria-label="AI assistant">
+        <div class="assistant-head section-head">
+          <div>
+            <span class="section-kicker">Step 3 · Assist</span>
+            <h2>Research assistant</h2>
+          </div>
+          <p class="muted section-sub">Compare datasets, ask follow-ups, get grounded recommendations.</p>
+        </div>
+        <div id="messages" class="messages chat-thread" role="log" aria-live="polite"></div>
+        <div id="focus-bar" class="focus-bar hidden" aria-live="polite">
+          <div class="focus-bar-main">
+            <span class="focus-label">Selected dataset</span>
+            <strong id="focus-name" class="focus-name"></strong>
+            <button type="button" id="focus-clear" class="btn ghost sm">Clear</button>
+          </div>
+          <div id="focus-prompts" class="focus-prompts" role="group" aria-label="Suggested questions"></div>
+        </div>
+        <form id="chat-form" class="chat-form chat-composer">
+          <textarea
+            id="message-input"
+            rows="3"
+            placeholder="e.g. Which of these is best for fine-tuning a classifier? Or describe the project you are building…"
+          ></textarea>
+          <div class="chat-composer-row">
+            <span class="composer-hint">Grounded in your catalog search · metadata only</span>
+            <button type="submit" id="send-btn" class="btn primary">Send</button>
+          </div>
         </form>
-        <ol id="search-results" class="search-results"></ol>
-      </section>
+        </section>
+      </div>
+
+      <footer class="compare-bar hidden" id="compare-bar">
+        <span id="compare-label">0 selected for comparison</span>
+        <div class="compare-actions">
+          <button type="button" id="compare-open" class="btn primary sm" disabled>Compare</button>
+          <button type="button" id="compare-clear" class="btn ghost sm">Clear selection</button>
+        </div>
+      </footer>
     </div>
+
+    <dialog id="compare-dialog" class="dialog">
+      <div class="dialog-head">
+        <h2>Dataset comparison</h2>
+        <button type="button" id="compare-close" class="btn icon" aria-label="Close">×</button>
+      </div>
+      <div class="table-wrap" id="compare-table"></div>
+    </dialog>
+
+    <dialog id="shortlist-dialog" class="dialog">
+      <div class="dialog-head">
+        <h2>Saved shortlist</h2>
+        <button type="button" id="shortlist-close" class="btn icon" aria-label="Close">×</button>
+      </div>
+      <div id="shortlist-list" class="shortlist-list"></div>
+      <button type="button" id="shortlist-clear" class="btn ghost sm">Clear shortlist</button>
+    </dialog>
+
     <script type="module" src="/static/app.js"></script>
   </body>
 </html>

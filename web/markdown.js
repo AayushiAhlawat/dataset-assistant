@@ -20,6 +20,8 @@ function inlineFormat(escaped) {
   );
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+  // stray single-asterisk emphasis the model didn't close
+  s = s.replace(/(^|[\s(])\*([^*\n]{2,120})\*/g, "$1<em>$2</em>");
   return s;
 }
 
@@ -66,7 +68,8 @@ export function renderMarkdown(raw) {
       while (i < lines.length) {
         const tline = lines[i].trim();
         if (!tline || !/^\d+\.\s/.test(tline)) break;
-        const itemText = tline.replace(/^\d+\.\s+/, "");
+        let itemText = tline.replace(/^\d+\.\s+/, "");
+        itemText = itemText.replace(/^repo_id:\s*/i, "").replace(/^\*\*repo_id\*\*:\s*/i, "");
         const subLines = [];
         i++;
         while (i < lines.length) {

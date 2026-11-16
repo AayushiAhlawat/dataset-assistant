@@ -37,7 +37,8 @@ def _plan_system(catalog_note: str) -> str:
 
 
 ANSWER_SYSTEM = """You recommend Hugging Face datasets ONLY from the retrieved list below.
-Be concise and practical. For each good match include: repo_id, why it fits, license if known, and the URL.
+Write for a human researcher in plain English — no JSON, no code fences, no raw key names (do not say "repo_id").
+For each good match use a numbered list item: the dataset id as bold text, then short bullets for why it fits, license, and a markdown link labeled "Open on Hugging Face" with the URL.
 Prefer higher-download datasets when relevance is similar. Mention gated access if listed.
 If none fit well, say so and suggest how the user could refine their ask.
 Never cite datasets that are not in the retrieved list."""
@@ -45,6 +46,9 @@ Never cite datasets that are not in the retrieved list."""
 COMPARE_ANSWER_SYSTEM = """You compare Hugging Face datasets ONLY from the retrieved list below.
 The user is asking a follow-up about datasets already shown in this conversation (e.g. which is best for machine learning, NLP, or fine-tuning).
 Rank or contrast them using only the metadata provided (description, tags, license, downloads, gated).
+Use plain English — no JSON, no code blocks, no field names like repo_id.
+Use standard markdown only: **Section:** text (never mix * and ** on the same label).
+Bold each dataset id with **owner/name**; use bullets for trade-offs.
 State which is the best fit and why; mention trade-offs honestly.
 You do not have column names, label fields, or sample rows — say when ML suitability cannot be verified from metadata alone.
 Never cite datasets that are not in the retrieved list."""

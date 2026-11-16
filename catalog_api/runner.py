@@ -125,4 +125,5 @@ def hit_to_api_dict(hit: SearchHit) -> dict[str, Any]:
         "downloads": hit.get("downloads"),
         "similarity": hit.get("similarity"),
         "description_snippet": hit.get("description_snippet"),
+        "tags": hit.get("tags"),
     }

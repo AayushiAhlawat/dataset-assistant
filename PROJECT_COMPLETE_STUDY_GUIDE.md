@@ -1,10 +1,10 @@
 # Hugging Face Dataset Discovery Assistant
 
-## Full project study guide (Phases 1–3)
+## Full project study guide (Phases 1–4)
 
 > **Purpose:** This is the document to reread when you want to remember **everything you built**, **why you built it**, **what every file and function does**, and **exactly how data flows** from Hugging Face → PostgreSQL → MiniLM → ChromaDB → **LangGraph + OpenAI** chat answers.
 >
-> **Scope:** Phase 1 (Hub metadata → PostgreSQL), Phase 2 (Postgres → MiniLM → Chroma semantic search), and **Phase 3** (LangGraph agent: plan → retrieve → hydrate → answer).
+> **Scope:** Phase 1 (Hub metadata → PostgreSQL), Phase 2 (Postgres → MiniLM → Chroma semantic search), **Phase 3** (LangGraph agent: plan → retrieve → hydrate → answer), and **Phase 4** (FastAPI + browser research workspace).
 >
 > **Source note:** This guide is based on the supplied Phase 1–2 architecture description and file/function notes. The *current* PostgreSQL-era Python and SQL source files were not included in the materials provided for this guide. Function behavior below follows your notes; illustrative pseudocode is explicitly marked. Consult the actual repository files for exact signatures, SQL, exception handling, API parameters, and implementation details.
 >
@@ -41,6 +41,9 @@
 25. [Phase 3 design decisions, costs, and limits](#25-phase-3-design-decisions-costs-and-limits)
 26. [Phase 3 troubleshooting](#26-phase-3-troubleshooting)
 27. [Phase 3 self-test questions](#27-phase-3-self-test-questions)
+28. [Phase 4 deep dive — web workspace](#28-phase-4--web-ui-fastapi)
+29. [Phase 4 file reference and UX map](#29-phase-4-file-reference-and-ux-map)
+30. [Phase 4 self-test questions](#30-phase-4-self-test-questions)
 
 ---
 
@@ -206,6 +209,18 @@ hf-dataset-assistant/
 ├── catalog_agent/               # Phase 3: LangGraph agent
 │   ├── __init__.py
 │   └── graph.py
+├── catalog_api/                 # Phase 4: HTTP API (shared runner with CLI)
+│   ├── __init__.py
+│   ├── app.py
+│   ├── runner.py
+│   └── messages.py
+├── web/                         # Phase 4: static UI (served at / and /static)
+│   ├── index.html
+│   ├── styles.css               # light/dark via data-theme on <html>
+│   ├── app.js
+│   ├── datasets.js
+│   ├── markdown.js
+│   └── chat-format.js
 ├── scripts/
 │   ├── init_postgres_schema.py
 │   ├── sync_hub_to_postgres.py
@@ -213,7 +228,8 @@ hf-dataset-assistant/
 │   ├── verify_postgres_catalog.py
 │   ├── build_vector_index.py
 │   ├── semantic_search.py
-│   └── chat_agent.py             # Phase 3 CLI
+│   ├── chat_agent.py             # Phase 3 CLI
+│   └── run_web.py                # Phase 4 uvicorn entry
 └── data/
     └── chroma/                  # Persistent Chroma vector index
 ```
@@ -1356,35 +1372,75 @@ Clarify-only turns: **one** OpenAI call.
 
 ## Final 30-second explanation (practice saying this aloud)
 
-> “I built a three-stage Hugging Face dataset discovery assistant. Phase 1 synced about 1.1 million public dataset metadata records into PostgreSQL with upsert and sync-run tracking. Phase 2 embedded about 438,000 described datasets with local MiniLM into Chroma for semantic search. Phase 3 is a LangGraph agent: OpenAI plans whether to clarify or search, Chroma retrieves top-k matches with the same local embeddings, PostgreSQL hydrates full metadata for those IDs, and OpenAI writes grounded recommendations with links. PostgreSQL is the source of truth, Chroma is the semantic index, and the LLM only explains what retrieval actually returned.”
+> “I built a four-stage Hugging Face dataset discovery assistant. Phase 1 synced about 1.1 million public dataset metadata records into PostgreSQL with upsert and sync-run tracking. Phase 2 embedded about 438,000 described datasets with local MiniLM into Chroma for semantic search. Phase 3 is a LangGraph agent: OpenAI plans whether to clarify or search, Chroma retrieves top-k matches, PostgreSQL hydrates metadata, and OpenAI writes grounded recommendations. Phase 4 is a FastAPI-backed research workspace: search and filters, dataset cards, compare and shortlist, and a sticky chat panel with the same agent. PostgreSQL is the source of truth, Chroma is the semantic index, and the LLM only explains what retrieval returned.”
 
 ---
 
 # 28. Phase 4 — Web UI (FastAPI)
 
-## 28.1 What it adds
+## 28.1 What problem Phase 4 solves
 
-- **Browser chat** with the same LangGraph agent as `scripts/chat_agent.py`.
-- **Quick search** panel calling semantic search only (no OpenAI).
-- **`thread_id`** stored in browser `sessionStorage` for multi-turn follow-ups.
+Phase 2 returns ranked rows; Phase 3 adds conversation. Phase 4 makes discovery **usable without a terminal**: search like a catalog, scan structured cards, compare candidates, and chat in a side panel while results stay visible.
 
-## 28.2 Layout
+## 28.2 UX flow (three steps)
 
-| Path | Role |
-|------|------|
-| `catalog_api/app.py` | FastAPI routes: `/api/health`, `/api/search`, `/api/chat`, `/` |
-| `catalog_api/runner.py` | Shared `run_chat_turn`, `run_semantic_search`, agent singleton |
-| `web/` | Static `index.html`, `app.js`, `styles.css` (served under `/static`) |
-| `scripts/run_web.py` | Uvicorn entry (`--host`, `--port`, `--reload`) |
+1. **Search** — Hero semantic query, chips, filters (min downloads, license substring, max shown). Calls `POST /api/search` with `k` (API max 50).
+2. **Results** — Grid of hydrated Chroma hits (similarity, tags, license, downloads). Client-side filters slice the last retrieval set; **max shown** can hide cards without a new search until you search again with a higher `k`.
+3. **Assist** — Right-hand **Research assistant** (`POST /api/chat`). `thread_id` in `sessionStorage` preserves multi-turn memory (compare follow-ups via LangGraph `compare_previous`).
 
-## 28.3 Run
+## 28.3 Extra browser features
+
+| Feature | Storage / behavior |
+|---------|-------------------|
+| Shortlist | `localStorage` (`hf_workspace_shortlist`) |
+| Theme (light/dark) | `localStorage` (`hf_workspace_theme`); inline head script avoids flash |
+| Ask AI on a card | Sets `focusDataset`; wraps message with metadata; neutral default questions |
+| Compare | Checkbox selection → modal table |
+
+## 28.4 API surface
+
+Same backend as CLI via `catalog_api/runner.py` (singleton agent, Chroma preflight).
+
+| Route | Notes |
+|-------|--------|
+| `GET /api/health` | `chroma_ok`, `openai_configured`, `chat_available` |
+| `POST /api/search` | No OpenAI; returns `tags` on hits when present in Chroma metadata |
+| `POST /api/chat` | Returns `reply`, `hits`, `thread_id` |
+
+## 28.5 Run
 
 ```bash
 python scripts/run_web.py
 # http://127.0.0.1:8000
 ```
 
-**Prerequisites:** same as Phase 3 (Postgres, Chroma, `OPENAI_API_KEY` for chat). Search works without OpenAI if Chroma is ready.
+**Prerequisites:** Postgres (hydration on chat), Chroma index, `OPENAI_API_KEY` for chat only.
+
+---
+
+# 29. Phase 4 file reference and UX map
+
+| File | Responsibility |
+|------|----------------|
+| `catalog_api/app.py` | FastAPI app, CORS, mounts `web/` as `/static`, serves `index.html` at `/` |
+| `catalog_api/runner.py` | `run_chat_turn`, `run_semantic_search`, `hit_to_api_dict`, env loading |
+| `catalog_api/messages.py` | Extract last assistant message from LangChain list |
+| `web/app.js` | Search, chat, filters, shortlist, compare, focus-dataset, theme toggle |
+| `web/datasets.js` | Filters, card helpers, match-reason text |
+| `web/markdown.js` | Safe subset markdown for assistant replies |
+| `web/chat-format.js` | Strip JSON-ish noise, fix bold glitches |
+| `web/styles.css` | Layout (results left, chat right); `[data-theme="light"]` / `[data-theme="dark"]` tokens |
+| `scripts/run_web.py` | Uvicorn |
+
+---
+
+# 30. Phase 4 self-test questions
+
+31. **Does `/api/search` call OpenAI?** No — only MiniLM + Chroma locally.
+32. **Where is conversation memory stored in the browser?** `sessionStorage` thread id for chat; separate from shortlist localStorage.
+33. **What does max shown do?** Limits visible cards after filters; re-run search to fetch a larger `k` from Chroma.
+34. **What does Ask AI do?** Selects a dataset and sends context + your question to the agent (not automatic “fits my use case”).
+35. **How do light and dark mode work?** `data-theme` on `<html>`; CSS variables per theme.
 
 ---
 
