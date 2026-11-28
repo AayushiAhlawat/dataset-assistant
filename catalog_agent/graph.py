@@ -15,6 +15,14 @@ from langgraph.graph.message import add_messages
 from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
 
+from catalog_agent.focus import (
+    detect_focus_repo_ids,
+    extract_repo_ids_from_text,
+    is_follow_up_question,
+    repo_ids_from_conversation,
+    resolve_focus_hits,
+    user_wants_comparison,
+)
 from catalog_search.catalog import DEFAULT_CHROMA_PATH
 from catalog_search.hydrate import format_hits_for_llm, hydrate_hits
 from catalog_search.search import SearchHit, semantic_search
@@ -22,9 +30,10 @@ from catalog_search.search import SearchHit, semantic_search
 _PLAN_RULES = """Rules:
 - If the user greets you or asks what you can do, set action=clarify with a short helpful reply.
 - If the request is too vague to search (e.g. "data" or "ML dataset" with no topic), ask ONE short clarifying question (action=clarify).
-- If the user refers to datasets already recommended in this thread ("which one", "which is best", "compare those", "the third one", "for machine learning" as a follow-up), and previous datasets are listed below, use action=compare_previous (do NOT run a new broad search).
+- If the user names specific Hub dataset id(s) (owner/name) or asks about ONE dataset from the prior list (e.g. "what about squad", "license on imdb"), use action=focus with focus_repo_ids — NOT compare_previous for the whole list.
+- If the user wants to compare or rank MANY prior results without naming ids ("which of those is best for NLP"), use action=compare_previous.
 - If you need a fresh discovery search (new topic or no prior results to compare), set action=search with search_query: a concise English phrase for semantic search (include region, domain, modality, format when the user mentioned them).
-- Do not invent dataset names; you only decide clarify vs search vs compare_previous.
+- Do not invent dataset names; you only decide clarify vs search vs compare_previous vs focus.
 """
 
 
@@ -53,15 +62,25 @@ State which is the best fit and why; mention trade-offs honestly.
 You do not have column names, label fields, or sample rows — say when ML suitability cannot be verified from metadata alone.
 Never cite datasets that are not in the retrieved list."""
 
+FOCUS_ANSWER_SYSTEM = """You answer questions about the specific Hugging Face dataset(s) listed below — and ONLY those.
+
+Use a direct Q&A style. Never title your reply as a comparison. Do not compare, rank, or discuss other datasets unless the user explicitly asked to compare.
+
+Use catalog metadata only (description, tags, license, downloads). For questions about algorithms, statistical methods, or mathematical formulation: report only what the description or tags say; if the catalog does not document it, say clearly that this metadata does not specify formulations or methods (you do not have the actual data files).
+
+Write in plain English with standard markdown. Bold each dataset id with **owner/name**.
+Never cite datasets that are not in the list below."""
+
 
 class PlanDecision(BaseModel):
     """Structured output from the planner: clarify, search, or compare prior results."""
 
-    action: Literal["clarify", "search", "compare_previous"] = Field(
+    action: Literal["clarify", "search", "compare_previous", "focus"] = Field(
         description=(
             "clarify = ask user one question; "
             "search = new semantic retrieval; "
-            "compare_previous = follow-up about datasets already recommended in this thread"
+            "compare_previous = rank/compare the full prior result set; "
+            "focus = answer about specific dataset id(s) only"
         )
     )
     message: str = Field(
@@ -72,6 +91,10 @@ class PlanDecision(BaseModel):
         default="",
         description="When action=search, query string for vector search",
     )
+    focus_repo_ids: list[str] = Field(
+        default_factory=list,
+        description="When action=focus, one or more owner/name Hub dataset ids",
+    )
 
 
 class AgentState(TypedDict, total=False):
@@ -81,6 +104,7 @@ class AgentState(TypedDict, total=False):
     search_query: str
     hits: list[SearchHit]
     last_hits: list[SearchHit]
+    active_focus: list[str]
     route: str
     answer_mode: str
 
@@ -160,10 +184,51 @@ def build_agent(settings: AgentSettings | None = None):
 
     plan_system = _plan_system(settings.catalog_note)
 
+    def _plan_focus(
+        focus_ids: list[str],
+        last_hits: list[SearchHit],
+        user_text: str,
+    ) -> dict:
+        focus_hits = resolve_focus_hits(focus_ids, last_hits)
+        compare = user_wants_comparison(user_text) and len(focus_hits) > 1
+        if settings.verbose_retrieval:
+            print(
+                f"Focus: {len(focus_hits)} dataset(s) "
+                f"({', '.join(focus_ids)}), mode={'compare' if compare else 'focus'}"
+            )
+        return {
+            "route": "answer",
+            "search_query": "",
+            "hits": focus_hits,
+            "answer_mode": "compare" if compare else "focus",
+            "active_focus": list(focus_ids),
+        }
+
     def plan_node(state: AgentState) -> dict:
         """Decide whether to clarify with the user or proceed with semantic search."""
-        transcript = _conversation_transcript(state["messages"])
+        user_text = _latest_user_text(state["messages"])
         last_hits = state.get("last_hits") or []
+        active_focus = list(state.get("active_focus") or [])
+
+        explicit_ids = extract_repo_ids_from_text(user_text)
+        if explicit_ids:
+            return _plan_focus(explicit_ids, last_hits, user_text)
+
+        if active_focus and is_follow_up_question(user_text):
+            return _plan_focus(active_focus, last_hits, user_text)
+
+        if is_follow_up_question(user_text):
+            prior_named = repo_ids_from_conversation(
+                state["messages"], human_message_class=HumanMessage
+            )
+            if prior_named:
+                return _plan_focus(prior_named, last_hits, user_text)
+
+        focus_ids = detect_focus_repo_ids(user_text, last_hits)
+        if focus_ids:
+            return _plan_focus(focus_ids, last_hits, user_text)
+
+        transcript = _conversation_transcript(state["messages"])
         prior = _format_last_hits_for_planner(last_hits)
         decision: PlanDecision = planner_structured().invoke(
             [
@@ -185,7 +250,18 @@ def build_agent(settings: AgentSettings | None = None):
                 "search_query": "",
                 "hits": [],
                 "answer_mode": "recommend",
+                "active_focus": active_focus,
             }
+        if decision.action == "focus" and decision.focus_repo_ids:
+            return _plan_focus(decision.focus_repo_ids, last_hits, user_text)
+
+        if (
+            decision.action == "compare_previous"
+            and active_focus
+            and is_follow_up_question(user_text)
+        ):
+            return _plan_focus(active_focus, last_hits, user_text)
+
         if decision.action == "compare_previous" and last_hits:
             if settings.verbose_retrieval:
                 print(
@@ -193,10 +269,11 @@ def build_agent(settings: AgentSettings | None = None):
                     f"({len(last_hits)} datasets), no new Chroma search"
                 )
             return {
-                "route": "compare",
+                "route": "answer",
                 "search_query": "",
                 "hits": list(last_hits),
                 "answer_mode": "compare",
+                "active_focus": [],
             }
         if decision.action == "compare_previous" and not last_hits:
             if settings.verbose_retrieval:
@@ -207,6 +284,7 @@ def build_agent(settings: AgentSettings | None = None):
             "search_query": query,
             "hits": [],
             "answer_mode": "recommend",
+            "active_focus": [],
         }
 
     def retrieve_node(state: AgentState) -> dict:
@@ -228,13 +306,16 @@ def build_agent(settings: AgentSettings | None = None):
         hits = state.get("hits") or []
         context = format_hits_for_llm(hits, hydrate_hits(hits))
         user_ask = _latest_user_text(state["messages"])
-        compare = state.get("answer_mode") == "compare"
-        system = COMPARE_ANSWER_SYSTEM if compare else ANSWER_SYSTEM
-        query_note = (
-            "(comparison of datasets from the previous search in this thread)"
-            if compare
-            else state.get("search_query", "")
-        )
+        mode = state.get("answer_mode") or "recommend"
+        if mode == "focus":
+            system = FOCUS_ANSWER_SYSTEM
+            query_note = f"(focused Q&A on {len(hits)} named dataset(s) only)"
+        elif mode == "compare":
+            system = COMPARE_ANSWER_SYSTEM
+            query_note = "(comparison of datasets from the previous search in this thread)"
+        else:
+            system = ANSWER_SYSTEM
+            query_note = state.get("search_query", "")
         reply = answer_llm().invoke(
             [
                 SystemMessage(content=system),
@@ -248,17 +329,31 @@ def build_agent(settings: AgentSettings | None = None):
             ]
         )
         content = reply.content if isinstance(reply.content, str) else str(reply.content)
+        prior = state.get("last_hits") or []
+        if mode == "focus" and prior:
+            keep_last_hits = list(prior)
+        else:
+            keep_last_hits = list(hits)
+        if mode == "focus":
+            next_focus = list(state.get("active_focus") or [])
+            if not next_focus:
+                next_focus = [str(h.get("repo_id")) for h in hits if h.get("repo_id")]
+        elif mode == "compare":
+            next_focus = []
+        else:
+            next_focus = []
         return {
             "messages": [AIMessage(content=content)],
-            "last_hits": list(hits),
+            "last_hits": keep_last_hits,
+            "active_focus": next_focus,
         }
 
     def route_after_plan(state: AgentState) -> str:
-        """Route to END, compare (skip retrieve), or new retrieval."""
+        """Route to END, answer (skip retrieve), or new retrieval."""
         route = state.get("route")
         if route == "end":
             return END
-        if route == "compare":
+        if route in ("compare", "answer"):
             return "answer"
         return "retrieve"
 

@@ -523,6 +523,16 @@ body {
   border: 1px solid var(--border-strong);
 }
 
+.filter-bar--compact {
+  margin-bottom: 1rem;
+  padding: 0.75rem 1rem;
+}
+
+.assistant-head .chat-starters {
+  margin-top: 0.65rem;
+  margin-bottom: 0.15rem;
+}
+
 .filter {
   display: flex;
   flex-direction: column;
@@ -1270,4 +1280,39 @@ table.cmp a {
     align-items: stretch;
     text-align: center;
   }
+}
+
+/* Chat-only layout */
+.app--chat-only {
+  max-width: 52rem;
+  margin: 0 auto;
+  padding: 0 1rem 1.5rem;
+}
+
+.app--chat-only .topbar--minimal {
+  margin-bottom: 0.75rem;
+}
+
+.assistant-section--solo {
+  position: static;
+  min-height: calc(100vh - 6.5rem);
+  max-height: none;
+  margin-top: 0;
+  width: 100%;
+}
+
+.assistant-section--solo .messages.chat-thread {
+  flex: 1;
+  min-height: min(50vh, 420px);
+  max-height: min(62vh, 640px);
+}
+
+.assistant-section--solo .assistant-head {
+  padding: 1rem 1.1rem 0.5rem;
+}
+
+.assistant-section--solo .messages.chat-thread,
+.assistant-section--solo .chat-composer {
+  margin-left: 1rem;
+  margin-right: 1rem;
 }

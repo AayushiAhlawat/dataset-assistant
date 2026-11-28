@@ -6,9 +6,9 @@
 >
 > **Scope:** Phase 1 (Hub metadata → PostgreSQL), Phase 2 (Postgres → MiniLM → Chroma semantic search), **Phase 3** (LangGraph agent: plan → retrieve → hydrate → answer), and **Phase 4** (FastAPI + browser research workspace).
 >
-> **Source note:** This guide is based on the supplied Phase 1–2 architecture description and file/function notes. The *current* PostgreSQL-era Python and SQL source files were not included in the materials provided for this guide. Function behavior below follows your notes; illustrative pseudocode is explicitly marked. Consult the actual repository files for exact signatures, SQL, exception handling, API parameters, and implementation details.
+> **Source note:** This guide is aligned with the **current repository** (`catalog_db/`, `catalog_search/`, `catalog_agent/`, `catalog_api/`, `web/`, `scripts/`). For exact signatures and SQL, read the source files.
 >
-> **Update:** Legacy CSV ingest (`ingest_hf_catalog.py`), Postgres→CSV export, and `--source csv` indexing were **removed**. The catalog is **PostgreSQL-only**; Phase 2 always indexes from Postgres.
+> **Updates:** Legacy CSV ingest was removed — catalog is **PostgreSQL-only**. Phase 3 adds **`focus`** (`catalog_agent/focus.py`) and **`active_focus`**. Phase 4 UI is **chat-only** (no results grid, compare, or shortlist in `web/index.html`); `/api/search` remains for programmatic use.
 
 ---
 
@@ -59,7 +59,7 @@ Three completed phases:
 
 - **Phase 1 = Build a catalog.** Ask the Hugging Face API for public dataset metadata; clean it; save records into **PostgreSQL**.
 - **Phase 2 = Build semantic search.** Read eligible descriptions from PostgreSQL; turn text into numerical **embeddings** using local **MiniLM**; store/search those embeddings with **ChromaDB**.
-- **Phase 3 = Conversational assistant.** **LangGraph** orchestrates: **OpenAI** decides clarify vs search → **Chroma** retrieves top-k → **PostgreSQL hydrates** full metadata → **OpenAI** writes grounded recommendations.
+- **Phase 3 = Conversational assistant.** **LangGraph** orchestrates: **plan** (clarify | search | compare_previous | **focus**) → optional **Chroma** retrieve → **PostgreSQL hydrate** in **answer** → **OpenAI** grounded reply.
 
 **One sentence to memorize:** **PostgreSQL keeps the facts; MiniLM + Chroma find similar datasets; OpenAI explains only what retrieval actually returned (RAG).**
 
@@ -132,17 +132,21 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["User message"] --> B["scripts/chat_agent.py"]
+    A["User message"] --> B["chat_agent.py or POST /api/chat"]
     B --> C["chroma_index_ready() preflight"]
-    C --> D["LangGraph: plan_node — OpenAI structured PlanDecision"]
-    D -->|clarify| E["AIMessage to user — END"]
-    D -->|search| F["retrieve_node — semantic_search()"]
+    C --> D["plan_node"]
+    D -->|rules: owner/name, active_focus| F2["focus → resolve_focus_hits"]
+    F2 --> P[("PostgreSQL")]
+    D -->|clarify| E["AIMessage — END"]
+    D -->|compare_previous| H["answer_node"]
+    D -->|planner: search| F["retrieve_node — semantic_search()"]
     F --> G[("Chroma: top-k hits")]
     G --> H["answer_node — hydrate_hits()"]
+    P --> H
     H --> I[("PostgreSQL: full rows for repo_ids")]
     I --> J["format_hits_for_llm()"]
-    J --> K["OpenAI answer — grounded reply"]
-    K --> L["AIMessage to user — END"]
+    J --> K["OpenAI answer"]
+    K --> L["AIMessage — END"]
 ```
 
 **When?** Each user turn in the chat CLI (or each `-m` message). **Output:** Natural-language dataset recommendations with Hub links. **Costs:** OpenAI tokens for plan + answer; **no** OpenAI for embeddings (still MiniLM locally).
@@ -208,7 +212,8 @@ hf-dataset-assistant/
 │   └── health.py                 # Chroma preflight before chat
 ├── catalog_agent/               # Phase 3: LangGraph agent
 │   ├── __init__.py
-│   └── graph.py
+│   ├── graph.py
+│   └── focus.py                 # Named-dataset focus: ids, Postgres resolve, follow-ups
 ├── catalog_api/                 # Phase 4: HTTP API (shared runner with CLI)
 │   ├── __init__.py
 │   ├── app.py
@@ -1131,30 +1136,31 @@ Three **nodes**, one **conditional edge** after plan:
 
 | Node | Model | Purpose |
 |------|--------|---------|
-| **plan** | OpenAI (structured `PlanDecision`, temp 0) | `clarify`, **`search`** (new Chroma), or **`compare_previous`** (reuse `last_hits`) |
-| **retrieve** | MiniLM + Chroma (local) | `semantic_search(query, k)` → `hits` (skipped on compare path) |
-| **answer** | OpenAI (temp 0.2) | Hydrate + `format_hits_for_llm` → recommend or compare; sets **`last_hits`** |
+| **plan** | Rules in `focus.py` + OpenAI structured `PlanDecision` (temp 0) | `clarify`, **`search`**, **`compare_previous`**, **`focus`** |
+| **retrieve** | MiniLM + Chroma (local) | `semantic_search(query, k)` → `hits` (skipped for clarify, focus, compare) |
+| **answer** | OpenAI (temp 0.2) | `hydrate_hits` + `format_hits_for_llm`; sets **`last_hits`** and **`active_focus`** |
 
-**Routes:**
+**Routes (`route_after_plan`):**
 
-- `plan` → if clarify → **END** (assistant message already added).
-- `plan` → if **compare_previous** and `last_hits` present → **answer** → **END** (no retrieve).
-- `plan` → if search → **retrieve** → **answer** → **END** (`last_hits` updated).
+- `route == "end"` (clarify) → **END**.
+- `route == "answer"` (focus or compare_previous) → **answer** → **END** (no retrieve).
+- `route == "retrieve"` (new search) → **retrieve** → **answer** → **END**.
 
 **State (`AgentState`):**
 
 - `messages` — conversation (accumulated with `add_messages`).
-- `search_query` — string used for Chroma.
+- `search_query` — string used for Chroma on search turns.
 - `hits` — `list[SearchHit]` for the current turn.
-- `last_hits` — `list[SearchHit]` from the **last answer** (for follow-ups like “which is best for ML?”).
-- `route` — `"end"`, `"retrieve"`, or `"compare"`.
-- `answer_mode` — `"recommend"` or `"compare"` (picks answer system prompt).
+- `last_hits` — prior search result set (for **`compare_previous`**; preserved on focus when already set).
+- `active_focus` — `owner/name` list for short follow-ups without retyping the id.
+- `route` — `"end"`, `"retrieve"`, or `"answer"`.
+- `answer_mode` — `"recommend"` | `"compare"` | `"focus"` (system prompt in `answer_node`).
 
-**Memory:** `MemorySaver` checkpointer + `thread_id` in `chat_agent.py` so multi-turn REPL keeps context.
+**Memory:** `MemorySaver` checkpointer + `thread_id` (`chat_agent.py`, web `sessionStorage`).
 
 ## 21.4 Planner vs answer LLM (two calls per search turn)
 
-1. **Planner** uses `.with_structured_output(PlanDecision)` — forces JSON-like fields: `action`, `message`, `search_query`.
+1. **Planner** uses `.with_structured_output(PlanDecision)` — fields: `action`, `message`, `search_query`, `focus_repo_ids` (when the LLM path runs; **focus** often bypasses the LLM when `owner/name` is in the user text).
 2. **Answer** uses normal chat — system prompt + user block containing **retrieved datasets text**.
 
 Why two steps? **Separation of concerns:** routing/clarification vs grounded writing. One conflated prompt is harder to tune and easier to hallucinate.
@@ -1181,6 +1187,28 @@ Why two steps? **Separation of concerns:** routing/clarification vs grounded wri
 
 If `compare_previous` is chosen but `last_hits` is empty, the graph **falls back** to a normal `search`.
 
+## 21.7 Focused Q&A on one dataset (`focus`)
+
+**Problem:** Users ask about a **specific** Hub id (`luviner/industrial-faults`), license, or a short follow-up after discussing one dataset. A new Chroma search may return unrelated rows.
+
+**Flow:**
+
+1. **`plan_node`** detects focus **before** the planner LLM when:
+   - `extract_repo_ids_from_text` finds `owner/name` or a Hub URL;
+   - `active_focus` is set and `is_follow_up_question` is true;
+   - `detect_focus_repo_ids` matches a name from **`last_hits`**;
+   - or the planner returns `action=focus` with `focus_repo_ids`.
+2. **`_plan_focus`** calls **`resolve_focus_hits`** (`catalog_agent/focus.py`):
+   - Prefer hits from **`last_hits`**;
+   - else **`fetch_datasets_by_repo_ids`** from Postgres;
+   - else a **stub** hit (id + URL only).
+3. Sets `route="answer"`, `answer_mode="focus"` (or `"compare"` if multiple ids and comparison language).
+4. **`answer_node`** uses **`FOCUS_ANSWER_SYSTEM`** — Q&A on listed datasets only; **no Chroma**.
+
+**Limits:** Answers use **Postgres hydration** (description capped at `LLM_DESCRIPTION_MAX_LEN` in `catalog.py`, default 2800). Full README / `card_json` are **not** included in the LLM context unless you extend `hydrate.py`.
+
+**Example:** “What’s the license on luviner/industrial-faults?” → plan (rules) → focus → answer (Postgres hydrate) → END.
+
 ---
 
 # 22. Phase 3 file and function reference
@@ -1192,8 +1220,10 @@ If `compare_previous` is chosen but `last_hits` is empty, the graph **falls back
 | `_PLAN_RULES` | string | Shared routing rules for the planner |
 | `_plan_system(catalog_note)` | function | Builds planner system prompt with live catalog size note |
 | `ANSWER_SYSTEM` | string | Grounded recommendation instructions |
-| `PlanDecision` | Pydantic model | `action: clarify\|search\|compare_previous`, `message`, `search_query` |
+| `PlanDecision` | Pydantic model | `action: clarify\|search\|compare_previous\|focus`, `message`, `search_query`, `focus_repo_ids` |
 | `COMPARE_ANSWER_SYSTEM` | string | Follow-up comparison prompt (rank/trade-offs, no invented columns) |
+| `FOCUS_ANSWER_SYSTEM` | string | Q&A on named datasets only; no comparison framing |
+| `_plan_focus(...)` | function | `resolve_focus_hits`, set `route=answer`, `active_focus` |
 | `_format_last_hits_for_planner(last_hits)` | function | Repo id list shown to planner for follow-up routing |
 | `AgentState` | TypedDict | Graph state fields |
 | `AgentSettings` | dataclass | `chroma_path`, `top_k`, `openai_model`, `catalog_note`, `verbose_retrieval` |
@@ -1205,7 +1235,18 @@ If `compare_previous` is chosen but `last_hits` is empty, the graph **falls back
 | `plan_node(state)` | node | Invoke planner; clarify → END or set `search_query` |
 | `retrieve_node(state)` | node | `semantic_search()` with `settings.top_k` |
 | `answer_node(state)` | node | `hydrate_hits` + `format_hits_for_llm` + answer LLM |
-| `route_after_plan(state)` | router | END if `route == "end"`, else `"retrieve"` |
+| `route_after_plan(state)` | router | END, `"answer"`, or `"retrieve"` |
+
+## 22.1b `catalog_agent/focus.py`
+
+| Function | Job |
+|----------|-----|
+| `extract_repo_ids_from_text` | Regex: `owner/name` and Hub dataset URLs |
+| `match_repo_ids_against_last_hits` | Short name from prior search list (e.g. “squad”) |
+| `resolve_focus_hits` | `last_hits` → Postgres → stub |
+| `is_follow_up_question` | Short non-search utterance in ongoing thread |
+| `detect_focus_repo_ids` | Explicit ids + names from `last_hits` |
+| `repo_ids_from_conversation` | Last explicit id in user history |
 
 **Call chain inside `build_agent` (search path):**
 
@@ -1273,6 +1314,8 @@ Returns full `description`, `tags`, `downloads`, `likes`, `gated`, etc.
 8. **`print_assistant`** shows the reply.
 
 **Clarify path example:** User says “hi” → planner `action=clarify` → `AIMessage` “What kind of datasets…” → **END** (no Chroma, no second LLM call).
+
+**Focus path example:** User says “What’s the license on luviner/industrial-faults?” → `plan_node` (regex, no planner) → `answer_node` hydrates one Postgres row → **END** (no Chroma).
 
 ---
 
@@ -1366,13 +1409,15 @@ Clarify-only turns: **one** OpenAI call.
 30. **After daily Postgres sync, are answers automatically fresher?** Hydration yes for text fields; semantic recall unchanged until Chroma rebuild.
 31. **What is `compare_previous`?** Planner action for follow-ups; reuses `last_hits` instead of a new Chroma query.
 32. **What is `last_hits`?** SearchHit list saved after each answer for the next compare turn.
-33. **When is `retrieve` skipped?** When route is `compare` after `compare_previous`.
+33. **When is `retrieve` skipped?** When `route` is `"answer"` (focus or compare_previous).
+34. **What is `focus`?** Q&A on named `repo_id(s)` without Chroma; hits from `last_hits` and/or Postgres.
+35. **What is `active_focus`?** Repo ids kept in graph state for short follow-up questions.
 
 ---
 
 ## Final 30-second explanation (practice saying this aloud)
 
-> “I built a four-stage Hugging Face dataset discovery assistant. Phase 1 synced about 1.1 million public dataset metadata records into PostgreSQL with upsert and sync-run tracking. Phase 2 embedded about 438,000 described datasets with local MiniLM into Chroma for semantic search. Phase 3 is a LangGraph agent: OpenAI plans whether to clarify or search, Chroma retrieves top-k matches, PostgreSQL hydrates metadata, and OpenAI writes grounded recommendations. Phase 4 is a FastAPI-backed research workspace: search and filters, dataset cards, compare and shortlist, and a sticky chat panel with the same agent. PostgreSQL is the source of truth, Chroma is the semantic index, and the LLM only explains what retrieval returned.”
+> “I built a four-stage Hugging Face dataset discovery assistant. Phase 1 synced public dataset metadata into PostgreSQL with upsert and sync-run tracking. Phase 2 embedded eligible described datasets with local MiniLM into Chroma for semantic search. Phase 3 is a LangGraph agent: plan chooses clarify, search, compare previous results, or focus on named datasets; Chroma runs only on new search; PostgreSQL hydrates metadata; OpenAI writes grounded replies. Phase 4 is FastAPI plus a chat-only web UI using the same agent; `/api/search` remains for direct semantic search. PostgreSQL is the source of truth for facts, Chroma is the semantic index, and the LLM only explains what’s in context.”
 
 ---
 
@@ -1380,22 +1425,26 @@ Clarify-only turns: **one** OpenAI call.
 
 ## 28.1 What problem Phase 4 solves
 
-Phase 2 returns ranked rows; Phase 3 adds conversation. Phase 4 makes discovery **usable without a terminal**: search like a catalog, scan structured cards, compare candidates, and chat in a side panel while results stay visible.
+Phase 3 works in the terminal. Phase 4 adds a **browser chat** and HTTP API so researchers can run the **same LangGraph agent** without `chat_agent.py`. Discovery, compare follow-ups, and focused questions on `owner/name` all go through **`POST /api/chat`**.
 
-## 28.2 UX flow (three steps)
+## 28.2 Current UX (chat-only)
 
-1. **Search** — Hero semantic query, chips, filters (min downloads, license substring, max shown). Calls `POST /api/search` with `k` (API max 50).
-2. **Results** — Grid of hydrated Chroma hits (similarity, tags, license, downloads). Client-side filters slice the last retrieval set; **max shown** can hide cards without a new search until you search again with a higher `k`.
-3. **Assist** — Right-hand **Research assistant** (`POST /api/chat`). `thread_id` in `sessionStorage` preserves multi-turn memory (compare follow-ups via LangGraph `compare_previous`).
+`web/index.html` uses class **`app--chat-only`**: one **Research assistant** column.
 
-## 28.3 Extra browser features
+1. User types a message or clicks a **starter chip** (prefills “Find Hugging Face datasets for: …”).
+2. **`POST /api/chat`** with `thread_id` from **`sessionStorage`** (`hf_dataset_assistant_thread_id`), `top_k` default 12 in `app.js`.
+3. Assistant reply rendered as markdown (`markdown.js`, `chat-format.js`).
+4. **Enter** sends; **Shift+Enter** newline.
+
+There is **no** in-page catalog grid, compare modal, or shortlist in the current HTML. Semantic search for tooling remains **`POST /api/search`**.
+
+## 28.3 Browser features
 
 | Feature | Storage / behavior |
 |---------|-------------------|
-| Shortlist | `localStorage` (`hf_workspace_shortlist`) |
+| Thread memory | `sessionStorage` (`hf_dataset_assistant_thread_id`) |
 | Theme (light/dark) | `localStorage` (`hf_workspace_theme`); inline head script avoids flash |
-| Ask AI on a card | Sets `focusDataset`; wraps message with metadata; neutral default questions |
-| Compare | Checkbox selection → modal table |
+| Health status | `GET /api/health` on load |
 
 ## 28.4 API surface
 
@@ -1404,8 +1453,8 @@ Same backend as CLI via `catalog_api/runner.py` (singleton agent, Chroma preflig
 | Route | Notes |
 |-------|--------|
 | `GET /api/health` | `chroma_ok`, `openai_configured`, `chat_available` |
-| `POST /api/search` | No OpenAI; returns `tags` on hits when present in Chroma metadata |
-| `POST /api/chat` | Returns `reply`, `hits`, `thread_id` |
+| `POST /api/search` | No OpenAI; MiniLM + Chroma |
+| `POST /api/chat` | LangGraph; returns `reply`, `hits`, `thread_id` |
 
 ## 28.5 Run
 
@@ -1414,7 +1463,7 @@ python scripts/run_web.py
 # http://127.0.0.1:8000
 ```
 
-**Prerequisites:** Postgres (hydration on chat), Chroma index, `OPENAI_API_KEY` for chat only.
+**Prerequisites:** Postgres (hydration + focus), Chroma index (search paths), `OPENAI_API_KEY` for chat.
 
 ---
 
@@ -1425,11 +1474,11 @@ python scripts/run_web.py
 | `catalog_api/app.py` | FastAPI app, CORS, mounts `web/` as `/static`, serves `index.html` at `/` |
 | `catalog_api/runner.py` | `run_chat_turn`, `run_semantic_search`, `hit_to_api_dict`, env loading |
 | `catalog_api/messages.py` | Extract last assistant message from LangChain list |
-| `web/app.js` | Search, chat, filters, shortlist, compare, focus-dataset, theme toggle |
-| `web/datasets.js` | Filters, card helpers, match-reason text |
+| `web/app.js` | Chat form, `/api/chat`, health, theme, starter chips |
+| `web/datasets.js` | Legacy helpers (not used by chat-only `index.html`) |
 | `web/markdown.js` | Safe subset markdown for assistant replies |
 | `web/chat-format.js` | Strip JSON-ish noise, fix bold glitches |
-| `web/styles.css` | Layout (results left, chat right); `[data-theme="light"]` / `[data-theme="dark"]` tokens |
+| `web/styles.css` | Chat-only layout; `[data-theme="light"]` / `[data-theme="dark"]` |
 | `scripts/run_web.py` | Uvicorn |
 
 ---
@@ -1437,9 +1486,9 @@ python scripts/run_web.py
 # 30. Phase 4 self-test questions
 
 31. **Does `/api/search` call OpenAI?** No — only MiniLM + Chroma locally.
-32. **Where is conversation memory stored in the browser?** `sessionStorage` thread id for chat; separate from shortlist localStorage.
-33. **What does max shown do?** Limits visible cards after filters; re-run search to fetch a larger `k` from Chroma.
-34. **What does Ask AI do?** Selects a dataset and sends context + your question to the agent (not automatic “fits my use case”).
+32. **Where is conversation memory stored in the browser?** `sessionStorage` thread id for `/api/chat`.
+33. **Does the current page show dataset cards?** No — chat-only UI; hits may be returned in the API JSON but are not rendered as a grid.
+34. **How do discovery and focus work in the browser?** Same as CLI: messages to `/api/chat`; agent runs plan → optional retrieve → answer.
 35. **How do light and dark mode work?** `data-theme` on `<html>`; CSS variables per theme.
 
 ---

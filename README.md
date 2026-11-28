@@ -1,12 +1,12 @@
 # Hugging Face Dataset Discovery
 
-Conversational assistant for finding datasets on the [Hugging Face Hub](https://huggingface.co/datasets) using metadata sync, semantic search, RAG chat, and a web UI (Phases 1–4).
+Conversational assistant for finding and discussing datasets on the [Hugging Face Hub](https://huggingface.co/datasets) using metadata sync, semantic search, RAG chat (LangGraph), and a chat-only web UI (Phases 1–4).
 
 **Deep dive (architecture, every file/function, flows):** [PROJECT_COMPLETE_STUDY_GUIDE.md](./PROJECT_COMPLETE_STUDY_GUIDE.md)
 
 ## Phase 1: Catalog ingest
 
-Sync metadata from the full Hub into **PostgreSQL** (`sync_hub_to_postgres.py`).
+Sync metadata from the full Hub into **PostgreSQL** (`sync_hub_to_postgres.py`). Ingest uses Hub list/API metadata (descriptions, tags, `card_json`, etc.) — **not** dataset file downloads.
 
 ### Setup
 
@@ -61,16 +61,16 @@ source .venv/bin/activate
 
 ### Catalog schema (`datasets` table)
 
-| Column        | Description                                      |
-|---------------|--------------------------------------------------|
-| `repo_id`     | Hub dataset id (e.g. `owner/name`)               |
-| `title`       | Display title (currently same as id)             |
-| `description` | Card / API description                           |
-| `source`      | Always `Hugging Face`                            |
-| `tags`        | JSON array of lowercase tags                     |
-| `url`         | `https://huggingface.co/datasets/{id}`           |
-| `license`     | License string when available                    |
-| `downloads`   | Hub download count when available                |
+Core columns (see `catalog_db/schema.sql` for the full list):
+
+| Column | Description |
+|--------|-------------|
+| `repo_id` | Hub dataset id (e.g. `owner/name`) |
+| `title`, `description` | Display title and card/API description |
+| `tags` | JSON array of lowercase tags |
+| `url`, `license`, `downloads`, `likes`, `gated` | Hub links and stats |
+| `card_json`, `siblings_json`, `raw_hub_json` | Extra Hub card metadata (stored at sync; not all sent to the LLM today) |
+| `hub_synced_at` | Last upsert time |
 
 ## Phase 2: Semantic search (Chroma + MiniLM)
 
@@ -93,32 +93,45 @@ python scripts/semantic_search.py "housing price time series" -k 8
 python scripts/semantic_search.py "medical imaging" --json
 ```
 
-Phase 3 hydrates top-k hits from Postgres (description, tags, stats) before the LLM answers.
-
 ## Phase 3: LangGraph agent (OpenAI + retrieval)
 
-Flow: **plan** (clarify | new **search** | **compare_previous**) → **retrieve** (optional) → **hydrate** (Postgres) → **answer**. Follow-ups like “which is best for ML?” reuse **`last_hits`** from the prior turn (no new Chroma search) when the planner chooses `compare_previous`.
+**Nodes:** `plan` → optional `retrieve` → `answer` (hydration runs inside `answer` via Postgres, not a separate node).
+
+**Planner actions:** `clarify` | `search` | `compare_previous` | **`focus`**
+
+| Action | What happens |
+|--------|----------------|
+| **clarify** | Assistant asks a question; graph ends (no Chroma). |
+| **search** | New `semantic_search` → hydrate → recommend datasets. |
+| **compare_previous** | Reuse **`last_hits`** from the prior search turn; compare without a new Chroma query. |
+| **focus** | Q&A on **named** `owner/name` id(s); **no Chroma**. Hits come from `last_hits` and/or **Postgres** (`catalog_agent/focus.py`). Sets **`active_focus`** for short follow-ups. |
+
+**Focus triggers (before the planner LLM):** explicit `owner/name` or Hub URL in the message; `active_focus` + short follow-up; dataset name matched against `last_hits`; or planner returns `action=focus` with `focus_repo_ids`.
 
 | File | Role |
 |------|------|
-| `catalog_agent/graph.py` | LangGraph: `plan` → `retrieve` → `answer`, in-memory thread memory |
-| `catalog_search/hydrate.py` | Load Postgres rows for top-k hits; format context for the LLM |
+| `catalog_agent/graph.py` | LangGraph: `plan` → `retrieve` → `answer`; `MemorySaver` + `thread_id` |
+| `catalog_agent/focus.py` | Extract repo ids, resolve hits from Postgres, follow-up heuristics |
+| `catalog_search/hydrate.py` | Load Postgres rows for hits; `format_hits_for_llm` (description cap 2800 chars) |
 | `catalog_search/health.py` | Verify Chroma index exists before chat starts |
 | `scripts/chat_agent.py` | CLI REPL or single `-m` message |
 
-**Requires:** `OPENAI_API_KEY` in `.env`, built Chroma index (`build_vector_index.py`), Postgres up (`DATABASE_URL` for hydration).
+**Requires:** `OPENAI_API_KEY` in `.env`, built Chroma index (for **search** paths), Postgres (`DATABASE_URL` for hydration and focus).
 
 Copy `.env.example` to `.env`. Optional: `OPENAI_MODEL` (default `gpt-4o-mini`).
 
 ```bash
 python scripts/chat_agent.py
 python scripts/chat_agent.py -m "datasets about youth unemployment in Africa"
+python scripts/chat_agent.py -m "What's the license on luviner/industrial-faults?" -v
 python scripts/chat_agent.py -m "housing time series" -k 10 -v
 ```
 
-## Phase 4: Web workspace (FastAPI + static UI)
+## Phase 4: Web UI (FastAPI + chat-only frontend)
 
-Research-style UI: **search-first** catalog discovery, **result cards**, and **LangGraph chat** in a right-hand panel (same agent and Chroma index as the CLI).
+**Browser:** single **Research assistant** chat (no catalog grid, compare, or shortlist in the current UI). Discovery and follow-ups go through **`POST /api/chat`** (same LangGraph agent as the CLI).
+
+**API:** semantic search is still available for scripts and integrations via **`POST /api/search`**.
 
 ```bash
 pip install -r requirements.txt
@@ -131,13 +144,11 @@ python scripts/run_web.py
 
 | Feature | Description |
 |---------|-------------|
-| **Hero search** | Semantic search + suggested query chips; optional filters (min downloads, license text, max shown) |
-| **Result cards** | Match %, tags, downloads, license, short “why it matched”; open on Hugging Face |
-| **Shortlist** | Save datasets in **localStorage** (browser only) |
-| **Compare** | Select 2+ cards → side-by-side table |
-| **Ask AI** | Pick a dataset, then chat with context (no assumed “use case” until you ask) |
-| **Research assistant** | Right column: multi-turn chat; `thread_id` in **sessionStorage** for follow-ups |
-| **Light / dark** | **Theme** toggle; preference saved in **localStorage** |
+| **Chat** | Multi-turn assistant; `thread_id` in **sessionStorage** (`hf_dataset_assistant_thread_id`) |
+| **Starter chips** | Example discovery prompts (submit a “find datasets …” message) |
+| **Enter to send** | **Enter** submits; **Shift+Enter** newline |
+| **Light / dark** | Theme toggle; preference in **localStorage** (`hf_workspace_theme`) |
+| **Status pill** | `/api/health` — Chroma + OpenAI readiness |
 
 ### API
 
@@ -153,23 +164,20 @@ python scripts/run_web.py
 |------|------|
 | `catalog_api/app.py` | FastAPI routes + static mounts |
 | `catalog_api/runner.py` | Shared `run_chat_turn`, `run_semantic_search` (CLI + API) |
-| `web/index.html`, `styles.css`, `app.js` | Workspace UI (**light/dark** CSS variables on `data-theme`) |
-| `web/datasets.js`, `web/markdown.js`, `web/chat-format.js` | Cards, filters, reply formatting |
+| `web/index.html`, `styles.css`, `app.js` | Chat-only UI |
+| `web/markdown.js`, `web/chat-format.js` | Reply markdown + cleanup |
+| `web/datasets.js` | Helpers (legacy; not wired in chat-only `index.html`) |
 | `scripts/run_web.py` | Uvicorn entry |
 
-**Prerequisites:** Postgres + Chroma index for search; `OPENAI_API_KEY` for chat. Search works without OpenAI when Chroma is ready.
+**Prerequisites:** Postgres + Chroma index for search paths; `OPENAI_API_KEY` for chat. Focus-only questions still need Postgres for metadata; discovery search needs Chroma.
 
-### Example: medical imaging project (browser)
+### Example: browser chat flow
 
 After `python scripts/run_web.py` and opening http://127.0.0.1:8000:
 
-1. Click the chip **medical imaging classification United States** (or type your own query) → **Search catalog**.
-2. Set **Min downloads** to `1000` and **License contains** to `cc` if you want stricter cards (filters apply to the current result set).
-3. Check two datasets → **Compare** in the bottom bar.
-4. In the right **Research assistant**, send:
-   `I need image classification datasets for a US university project. Prefer open licenses.`
-5. Follow up (same tab, same session): `Which of these is best for fine-tuning a small CNN?`
-6. On one card, click **Ask AI** → pick **What is this dataset about?** → **Send**.
+1. Click a starter chip or type: `Find medical imaging classification datasets in English`.
+2. Follow up: `Which of these is best for fine-tuning a small CNN?` (uses `compare_previous` + `last_hits`).
+3. Ask about one dataset: `What's the license on owner/name?` or name a repo from the prior list (uses **focus**).
 
 ### Example: API (curl)
 
@@ -210,6 +218,16 @@ curl -s -X POST http://127.0.0.1:8000/api/chat \
   }' | python -m json.tool
 ```
 
+Focus (no new Chroma search):
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/chat \
+  -H "Content-Type: application/json" \
+  -d '{
+    "message": "What is the license on luviner/industrial-faults?"
+  }' | python -m json.tool
+```
+
 ### Example: CLI (same backend logic)
 
 ```bash
@@ -221,5 +239,5 @@ python scripts/chat_agent.py -m "youth unemployment datasets in Africa" -k 8
 
 1. **Phase 1** — HF metadata ETL — **implemented**
 2. **Phase 2** — Embeddings + semantic search — **implemented**
-3. **Phase 3** — LangGraph agent — **implemented**
-4. **Phase 4** — FastAPI + web UI — **implemented**
+3. **Phase 3** — LangGraph agent (search, compare, focus) — **implemented**
+4. **Phase 4** — FastAPI + chat-only web UI — **implemented**
