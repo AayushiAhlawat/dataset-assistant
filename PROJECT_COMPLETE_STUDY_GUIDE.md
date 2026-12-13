@@ -4,11 +4,11 @@
 
 > **Purpose:** This is the document to reread when you want to remember **everything you built**, **why you built it**, **what every file and function does**, and **exactly how data flows** from Hugging Face → PostgreSQL → MiniLM → ChromaDB → **LangGraph + OpenAI** chat answers.
 >
-> **Scope:** Phase 1 (Hub metadata → PostgreSQL), Phase 2 (Postgres → MiniLM → Chroma semantic search), **Phase 3** (LangGraph agent: plan → retrieve → hydrate → answer), and **Phase 4** (FastAPI + browser research workspace).
+> **Scope:** Phase 1 (Hub metadata → PostgreSQL), Phase 2 (Postgres → MiniLM → Chroma semantic search), **Phase 3** (LangGraph agent: plan → retrieve or enrich → answer), and **Phase 4** (FastAPI + browser research workspace).
 >
 > **Source note:** This guide is aligned with the **current repository** (`catalog_db/`, `catalog_search/`, `catalog_agent/`, `catalog_api/`, `web/`, `scripts/`). For exact signatures and SQL, read the source files.
 >
-> **Updates:** Legacy CSV ingest was removed — catalog is **PostgreSQL-only**. Phase 3 adds **`focus`** (`catalog_agent/focus.py`) and **`active_focus`**. Phase 4 UI is **chat-only** (no results grid, compare, or shortlist in `web/index.html`); `/api/search` remains for programmatic use.
+> **Updates:** Legacy CSV ingest was removed — catalog is **PostgreSQL-only**. Phase 3 adds **`focus`** (`catalog_agent/focus.py`), **`active_focus`**, and **`enrich`** (`catalog_search/enrich.py` plus the `dataset_evidence` cache). Phase 4 UI is **chat-only** (no results grid, compare, or shortlist in `web/index.html`); `/api/search` remains for programmatic use. Source links in chat open a Hugging Face dataset or viewer page, not the Dataset Viewer JSON API.
 
 ---
 
@@ -59,9 +59,9 @@ Three completed phases:
 
 - **Phase 1 = Build a catalog.** Ask the Hugging Face API for public dataset metadata; clean it; save records into **PostgreSQL**.
 - **Phase 2 = Build semantic search.** Read eligible descriptions from PostgreSQL; turn text into numerical **embeddings** using local **MiniLM**; store/search those embeddings with **ChromaDB**.
-- **Phase 3 = Conversational assistant.** **LangGraph** orchestrates: **plan** (clarify | search | compare_previous | **focus**) → optional **Chroma** retrieve → **PostgreSQL hydrate** in **answer** → **OpenAI** grounded reply.
+- **Phase 3 = Conversational assistant.** **LangGraph** orchestrates: **plan** (clarify | search | compare_previous | **focus**) → **Chroma retrieve** for discovery, or **enrich** for a named dataset → **answer** (Postgres hydration plus evidence) → **OpenAI** grounded reply.
 
-**One sentence to memorize:** **PostgreSQL keeps the facts; MiniLM + Chroma find similar datasets; OpenAI explains only what retrieval actually returned (RAG).**
+**One sentence to memorize:** **PostgreSQL keeps the catalog facts; MiniLM + Chroma find similar datasets; enrich adds README or Dataset Viewer evidence for one named dataset; OpenAI explains only what that context supports.**
 
 ---
 
@@ -136,20 +136,22 @@ flowchart TD
     B --> C["chroma_index_ready() preflight"]
     C --> D["plan_node"]
     D -->|rules: owner/name, active_focus| F2["focus → resolve_focus_hits"]
-    F2 --> P[("PostgreSQL")]
+    F2 --> EN["enrich_node"]
+    EN --> P[("PostgreSQL catalog + dataset_evidence")]
+    EN --> HF["Hugging Face README or Dataset Viewer, if cache is missing or stale"]
+    HF --> P
+    P --> H["answer_node"]
     D -->|clarify| E["AIMessage — END"]
-    D -->|compare_previous| H["answer_node"]
+    D -->|compare_previous| H
     D -->|planner: search| F["retrieve_node — semantic_search()"]
     F --> G[("Chroma: top-k hits")]
-    G --> H["answer_node — hydrate_hits()"]
-    P --> H
-    H --> I[("PostgreSQL: full rows for repo_ids")]
-    I --> J["format_hits_for_llm()"]
-    J --> K["OpenAI answer"]
+    G --> H
+    H --> I["hydrate_hits + format_evidence_for_llm"]
+    I --> K["OpenAI answer"]
     K --> L["AIMessage — END"]
 ```
 
-**When?** Each user turn in the chat CLI (or each `-m` message). **Output:** Natural-language dataset recommendations with Hub links. **Costs:** OpenAI tokens for plan + answer; **no** OpenAI for embeddings (still MiniLM locally).
+**When?** Each user turn in the chat CLI, the web UI, or `POST /api/chat`. **Output:** Natural-language recommendations or a direct answer about one dataset, with a **source** link to a Hugging Face page. **Costs:** OpenAI tokens for plan (search and clarify) and answer; Hugging Face HTTPS only when focused evidence is missing or stale; **no** OpenAI for embeddings (still MiniLM locally). Focus turns that already name `owner/name` skip the planner LLM.
 
 > **Critical:** A daily Hub sync updates **PostgreSQL**, **not Chroma**. New metadata is searchable semantically only after the Chroma index is updated/rebuilt. Hydration reads **live Postgres**, so descriptions/tags can be newer than what was embedded until you **rebuild the index**.
 
@@ -168,7 +170,7 @@ flowchart TD
 | **`psycopg`** | Connector between Python and Postgres | Creates DB connections and executes SQL |
 | **`.env` / `python-dotenv`** | Private configuration notes | Loads DB URL and optional Hugging Face token |
 | **Sentence Transformers** | Text-to-number meaning translator | Provides pretrained embedding models |
-| **LangGraph** | Stateful workflow graph for agents | Runs plan → retrieve → answer with memory |
+| **LangGraph** | Stateful workflow graph for agents | Runs plan → retrieve or enrich → answer with memory |
 | **LangChain OpenAI** | OpenAI chat client wrapper | Structured planner output + final answer text |
 | **OpenAI API** | Cloud language model service | Clarification, search-query rewriting, grounded recommendations (**Phase 3 only**) |
 | **MiniLM** | Specific small Transformer model | Converts text into 384-dimensional vectors |
@@ -201,14 +203,16 @@ hf-dataset-assistant/
 │   ├── connection.py
 │   ├── hub_row.py
 │   ├── repository.py
+│   ├── evidence.py               # dataset_evidence cache read/write
 │   └── index_queries.py          # Phase 2 index + Phase 3 hydration SQL
-├── catalog_search/              # Phase 2 search + Phase 3 hydration/health
+├── catalog_search/              # Phase 2 search + Phase 3 hydration/enrich
 │   ├── __init__.py
 │   ├── catalog.py
 │   ├── store.py
 │   ├── search.py
 │   ├── postgres_catalog.py
-│   ├── hydrate.py                # Postgres lookup + LLM context formatting
+│   ├── hydrate.py                # Catalog rows, evidence formatting, citation page
+│   ├── enrich.py                 # Focused-question evidence rules and Hub fetches
 │   └── health.py                 # Chroma preflight before chat
 ├── catalog_agent/               # Phase 3: LangGraph agent
 │   ├── __init__.py
@@ -224,7 +228,7 @@ hf-dataset-assistant/
 │   ├── styles.css               # light/dark via data-theme on <html>
 │   ├── app.js
 │   ├── datasets.js
-│   ├── markdown.js
+│   ├── markdown.js              # Render replies; rewrite Viewer API links to the dataset page
 │   └── chat-format.js
 ├── scripts/
 │   ├── init_postgres_schema.py
@@ -235,6 +239,8 @@ hf-dataset-assistant/
 │   ├── semantic_search.py
 │   ├── chat_agent.py             # Phase 3 CLI
 │   └── run_web.py                # Phase 4 uvicorn entry
+├── tests/
+│   └── test_enrich.py            # Mocked enrich and graph-routing tests
 └── data/
     └── chroma/                  # Persistent Chroma vector index
 ```
@@ -246,12 +252,18 @@ DATABASE_URL=postgresql://YOUR_USER:YOUR_PASSWORD@localhost:5432/YOUR_DATABASE
 HF_TOKEN=YOUR_OPTIONAL_HUGGING_FACE_TOKEN
 OPENAI_API_KEY=sk-...
 OPENAI_MODEL=gpt-4o-mini
+# Optional evidence cache and Hub fetches
+# EVIDENCE_MAX_AGE_SECONDS=86400
+# EVIDENCE_HTTP_TIMEOUT=10
+# EVIDENCE_MAX_BYTES=500000
 ```
 
-- **`DATABASE_URL`**: Phase 1 sync, Phase 2 index build, **Phase 3 hydration** after Chroma retrieval.
-- **`HF_TOKEN`**: optional authentication for permitted Hub API calls and rate limits.
-- **`OPENAI_API_KEY`**: **required for Phase 3** (`chat_agent.py`).
+- **`DATABASE_URL`**: Phase 1 sync, Phase 2 index build, Phase 3 hydration, and the `dataset_evidence` cache.
+- **`HF_TOKEN`**: optional. Used for Hub sync rate limits and for README or Dataset Viewer requests on gated datasets.
+- **`OPENAI_API_KEY`**: **required for Phase 3** (`chat_agent.py` and `/api/chat`).
 - **`OPENAI_MODEL`**: optional; defaults to `gpt-4o-mini` in `AgentSettings`.
+- **`EVIDENCE_MAX_AGE_SECONDS`**: how long a cached README, schema, split list, or statistics row stays fresh. Default 86400 (24 hours).
+- **`EVIDENCE_HTTP_TIMEOUT`** / **`EVIDENCE_MAX_BYTES`**: bound each live Hugging Face request. Defaults are 10 seconds and 500000 bytes.
 
 Do not commit `.env` or put real passwords/tokens in screenshots, examples, or GitHub.
 
@@ -308,12 +320,13 @@ DO UPDATE SET downloads = EXCLUDED.downloads;
 
 If `example/salary-dataset` already exists, update it; don't create a duplicate. This is *conceptual SQL*, not the entire actual project's `UPSERT_DATASET` statement.
 
-## 6.4 Why do you have two tables?
+## 6.4 Why do you have three tables?
 
 - **`datasets`:** *What information do we currently know about each dataset?*
 - **`sync_runs`:** *When did we attempt to refresh this information, and did the job succeed?*
+- **`dataset_evidence`:** *What README or Dataset Viewer fact did we fetch for a focused question, and is it still fresh?*
 
-The second helps you detect interrupted/failed jobs and determine the cutoff for later incremental syncs.
+`sync_runs` helps you detect interrupted jobs and choose the cutoff for later incremental syncs. `dataset_evidence` is not filled by the Hub sync. The enrich node writes it when a named-dataset question needs a README, a schema, a split list, or statistics.
 
 ---
 
@@ -328,6 +341,7 @@ For every function, remember **input → job → output**.
 | `datasets` table | SQL schema | Stores one row per Hub dataset | Relational catalog |
 | DB indexes | Table fields | Speed up certain searches/sorts | More efficient queries |
 | `sync_runs` table | SQL schema | Logs sync execution | Synchronization history |
+| `dataset_evidence` table | SQL schema | Caches one evidence blob per dataset, type, subset, and split | README / Viewer cache for focus questions |
 
 Your notes specify indexes used for `downloads`, `last_modified` and tags (including a GIN index for tags).
 
@@ -424,6 +438,16 @@ sync_hub_to_postgres.main()
 | `scripts/init_postgres_schema.py` | `main()` → `apply_schema()` | Create/verify tables once |
 | `scripts/verify_postgres_catalog.py` | `catalog_stats()` + `last_sync_run()` | Check catalog health, recent job, top records |
 | `scripts/run_daily_sync.sh` | Shell wrapper | Activate environment and run `--mode daily` |
+
+## 7.9 `catalog_db/evidence.py` — cache for focused questions
+
+| Function | Job |
+|---|---|
+| `fetch_evidence` | Load one cache row by dataset, evidence type, subset, and split |
+| `upsert_evidence` | Insert or replace that row |
+| `PostgresEvidenceCache` | Short-lived connections used by enrich. Connection errors are swallowed so the turn can still answer from catalog fields. |
+
+Primary key is `(repo_id, evidence_type, subset, split)`. `subset` and `split` are empty strings when the fact is not split-specific. `init_postgres_schema.py` creates this table with the rest of the schema.
 
 ---
 
@@ -639,8 +663,12 @@ Your notes specify that the *main full build* uses `build_from_postgres()` and `
 
 | Function | Input | Output | Job |
 |---|---|---|---|
-| `hydrate_hits(hits)` | `list[SearchHit]` from Chroma | `dict[repo_id → row]` | `fetch_datasets_by_repo_ids()` in Postgres |
-| `format_hits_for_llm(hits, details)` | Hits + hydrated rows | Multi-dataset plain text | Full description (up to `LLM_DESCRIPTION_MAX_LEN`), tags, downloads, likes, gated, URL |
+| `hydrate_hits(hits)` | `list[SearchHit]` from Chroma or focus | `dict[repo_id → row]` | `fetch_datasets_by_repo_ids()` in Postgres. The row includes `sha` so evidence can store a revision. |
+| `format_hits_for_llm(hits, details)` | Hits + hydrated rows | Multi-dataset plain text | Description (up to `LLM_DESCRIPTION_MAX_LEN`), tags, downloads, likes, gated, URL. Gated is `false`, `unknown`, or a mode such as `auto`. |
+| `gated_state(value)` / `format_gated_for_prompt(value)` | Catalog `gated` cell | `false`, `true`, or `unknown` | A missing flag is unknown. It is not treated as not-gated. |
+| `citation_page(item)` | One evidence item | `https://huggingface.co/datasets/...` URL | Page a person should open. Schema uses `/viewer`. Statistics for one subset and split uses `/viewer/{subset}/{split}`. |
+| `format_evidence_for_llm(items)` | Evidence list | Bounded plain text | Facts, notes, the human `page`, and the API URL the bytes were read from. README excerpts are marked as source material. |
+| `evidence_for_repo_ids(evidence, repo_ids)` | Evidence + current hit ids | Filtered list | Drops evidence for datasets that are not in this turn's hits. |
 
 **Hydration analogy:** Chroma gives you a library-card number; hydration uses that number to bring back the **full catalog record** so the LLM does not rely on a 400-character snippet alone.
 
@@ -1034,20 +1062,26 @@ User search text
     → top-k SearchHit records
     → terminal output
 
-PHASE 3 — CHAT (one turn)
+PHASE 3 — DISCOVERY
 User message
-    → chat_agent.main() → build_agent()
-    → plan_node (OpenAI PlanDecision)
+    → plan_node (OpenAI PlanDecision, action=search)
     → retrieve_node → semantic_search()
     → answer_node → hydrate_hits() + format_hits_for_llm()
     → OpenAI grounded answer → AIMessage
+
+PHASE 3 — NAMED DATASET
+User message with owner/name, or a short follow-up while active_focus is set
+    → plan_node (rules, usually no planner LLM)
+    → enrich_node → catalog and/or README / Dataset Viewer
+    → answer_node → catalog fields + evidence for those repo_ids only
+    → OpenAI direct answer, source link = Hugging Face page
 ```
 
 ## 19.2 One line for each key file
 
 | File | One-line memory aid |
 |---|---|
-| `schema.sql` | Defines catalog and sync-log tables |
+| `schema.sql` | Defines `datasets`, `sync_runs`, and `dataset_evidence` |
 | `connection.py` | Connect Python to PostgreSQL |
 | `hub_row.py` | Convert Hub info to DB-ready data |
 | `repository.py` | Insert/update and query PostgreSQL |
@@ -1059,8 +1093,10 @@ User message
 | `catalog_search/search.py` | Query Chroma and return matches |
 | `semantic_search.py` | Search from the terminal |
 | `catalog_search/health.py` | Preflight Chroma before chat |
-| `catalog_search/hydrate.py` | Postgres enrichment for LLM context |
-| `catalog_agent/graph.py` | LangGraph plan → retrieve → answer |
+| `catalog_search/hydrate.py` | Catalog text and evidence block for the answer model |
+| `catalog_search/enrich.py` | Decide and load README / Viewer evidence |
+| `catalog_db/evidence.py` | PostgreSQL cache for that evidence |
+| `catalog_agent/graph.py` | LangGraph plan → retrieve or enrich → answer |
 | `scripts/chat_agent.py` | Interactive Phase 3 CLI |
 
 ## 19.3 Most important input/output pairs
@@ -1103,7 +1139,7 @@ Use these to check whether you can explain the project without looking at the co
 17. **If you sync Postgres today, will Chroma automatically refresh?** No. Your current pipeline requires an explicit index rebuild.
 18. **What's dangerous about running `build_vector_index.py --limit 500`?** With the documented delete-and-rebuild behavior, it can replace the large index with only 500 entries.
 19. **Could you use OpenAI embeddings instead of MiniLM?** Yes, but it requires API use and rebuilding/querying the index with the replacement model.
-20. **Where does the LLM fit?** In Phase 3: plan (clarify vs search) and answer (recommendations). Phases 1–2 work without OpenAI.
+20. **Where does the LLM fit?** In Phase 3: the planner (clarify, search, compare, or focus when rules do not already match) and the answer. A named `owner/name` skips the planner. Enrich itself is Python, not another model call. Phases 1–2 work without OpenAI.
 
 ---
 
@@ -1116,34 +1152,38 @@ Use these to check whether you can explain the project without looking at the co
 **Phase 3** adds a **conversation layer**:
 
 - Ask a **clarifying question** when the request is too vague.
-- Turn messy chat into a **focused search query** for Chroma.
-- **Retrieve** top-k matches (same as Phase 2).
-- **Hydrate** full metadata from Postgres (longer descriptions, tags, stats).
-- **Answer** in plain English with repo IDs, reasons, and URLs — **only** for retrieved datasets.
+- Turn messy chat into a **search query** for Chroma.
+- **Retrieve** top-k matches (same as Phase 2) for discovery.
+- **Hydrate** catalog metadata from Postgres (description, tags, license, gated).
+- **Enrich** a named dataset with a README or Dataset Viewer facts when the catalog does not already answer the question.
+- **Answer** in plain English with repo IDs, reasons, and source URLs — only for the datasets in this turn.
 
-This is **RAG** (Retrieval-Augmented Generation): retrieval is not optional; the LLM must not invent dataset names.
+Discovery is **RAG** (Retrieval-Augmented Generation): the model must not invent dataset names. A focused answer must not invent class names or totals the evidence does not verify.
 
 ## 21.2 What Phase 3 does *not* do
 
-- Does **not** call Hugging Face live search on every message (uses **local index**).
-- Does **not** download dataset files or show sample rows from Parquet.
+- Does **not** call Hugging Face live search for discovery (uses the **local Chroma index**).
+- Does **not** download dataset files or treat sample rows as totals.
 - Does **not** re-embed queries with OpenAI (still **MiniLM** via Chroma).
 - Does **not** automatically refresh Chroma when Postgres syncs.
+- Does **not** fetch a README or the Dataset Viewer for a discovery or compare-previous turn.
 
 ## 21.3 The LangGraph graph (mental model)
 
-Three **nodes**, one **conditional edge** after plan:
+Four **nodes**, one **conditional edge** after plan:
 
 | Node | Model | Purpose |
 |------|--------|---------|
-| **plan** | Rules in `focus.py` + OpenAI structured `PlanDecision` (temp 0) | `clarify`, **`search`**, **`compare_previous`**, **`focus`** |
-| **retrieve** | MiniLM + Chroma (local) | `semantic_search(query, k)` → `hits` (skipped for clarify, focus, compare) |
-| **answer** | OpenAI (temp 0.2) | `hydrate_hits` + `format_hits_for_llm`; sets **`last_hits`** and **`active_focus`** |
+| **plan** | Rules in `focus.py` + OpenAI structured `PlanDecision` (temp 0) | `clarify`, **`search`**, **`compare_previous`**, **`focus`**. Clears `evidence` on every turn. |
+| **retrieve** | MiniLM + Chroma (local) | `semantic_search(query, k)` → `hits`. Used for discovery only. |
+| **enrich** | Python rules + optional HTTPS | Evidence for the current `hits` only. Used for focus. |
+| **answer** | OpenAI (temp 0.2) | `hydrate_hits` + evidence for those repo ids; sets **`last_hits`** and **`active_focus`** |
 
 **Routes (`route_after_plan`):**
 
 - `route == "end"` (clarify) → **END**.
-- `route == "answer"` (focus or compare_previous) → **answer** → **END** (no retrieve).
+- `route == "answer"` (`compare_previous`) → **answer** → **END**.
+- `route == "enrich"` (focus) → **enrich** → **answer** → **END**.
 - `route == "retrieve"` (new search) → **retrieve** → **answer** → **END**.
 
 **State (`AgentState`):**
@@ -1153,8 +1193,9 @@ Three **nodes**, one **conditional edge** after plan:
 - `hits` — `list[SearchHit]` for the current turn.
 - `last_hits` — prior search result set (for **`compare_previous`**; preserved on focus when already set).
 - `active_focus` — `owner/name` list for short follow-ups without retyping the id.
-- `route` — `"end"`, `"retrieve"`, or `"answer"`.
+- `route` — `"end"`, `"retrieve"`, `"enrich"`, or `"answer"`.
 - `answer_mode` — `"recommend"` | `"compare"` | `"focus"` (system prompt in `answer_node`).
+- `evidence` — list of evidence dicts for this turn. Plan sets it to `[]`. Enrich replaces it. Answer keeps only items whose `repo_id` is in the current hits.
 
 **Memory:** `MemorySaver` checkpointer + `thread_id` (`chat_agent.py`, web `sessionStorage`).
 
@@ -1202,12 +1243,37 @@ If `compare_previous` is chosen but `last_hits` is empty, the graph **falls back
    - Prefer hits from **`last_hits`**;
    - else **`fetch_datasets_by_repo_ids`** from Postgres;
    - else a **stub** hit (id + URL only).
-3. Sets `route="answer"`, `answer_mode="focus"` (or `"compare"` if multiple ids and comparison language).
-4. **`answer_node`** uses **`FOCUS_ANSWER_SYSTEM`** — Q&A on listed datasets only; **no Chroma**.
+3. Sets `route="enrich"`, `answer_mode="focus"` (or `"compare"` if several named ids and the user asked to compare them).
+4. **`enrich_node`** calls **`gather_evidence`** for those repo ids only. See §21.8.
+5. **`answer_node`** uses **`FOCUS_ANSWER_SYSTEM`** when `answer_mode` is focus. It passes catalog fields and the evidence block. The source link in the reply is the human `page` URL.
 
-**Limits:** Answers use **Postgres hydration** (description capped at `LLM_DESCRIPTION_MAX_LEN` in `catalog.py`, default 2800). Full README / `card_json` are **not** included in the LLM context unless you extend `hydrate.py`.
+**Example:** “What is the license for stanfordnlp/imdb?” → plan (rules) → enrich (catalog license, no Hub request) → answer → END.
 
-**Example:** “What’s the license on luviner/industrial-faults?” → plan (rules) → focus → answer (Postgres hydrate) → END.
+**Example:** “Does nyu-mll/glue have a neutral label?” → plan → enrich (Viewer `/info`, cached after the first fetch) → answer cites the viewer page → END.
+
+## 21.8 Evidence enrichment (`enrich`)
+
+**Problem:** Catalog metadata has a description, license, and gated flag. It does not reliably contain class names, split counts, or the full README.
+
+**Rules** live in `classify_needs()` in `catalog_search/enrich.py`. There is no extra LLM call to decide what to fetch.
+
+| Need | When | Where it comes from |
+|------|------|---------------------|
+| `license` | “what is the license” | `datasets.license`. Empty means missing, not a guessed SPDX id. |
+| `access` | gated / private / restricted | `datasets.gated`. `false` and unknown stay distinct. |
+| `readme` | purpose, collection, limitations | Catalog description if it already covers that aspect; otherwise `README.md` on the dataset repo. |
+| `schema` | columns, types, class names, “neutral label” | Dataset Viewer `/splits` and `/info`. |
+| `statistics` | how many, class balance, distribution | Dataset Viewer `/statistics` for one config and split. |
+
+**Label honesty:** only a `ClassLabel` name list confirms values. A string column named `label` sets `labels_verified` false. The answer is instructed to say “I couldn't verify it from the available sources” rather than invent names or conclude a label is absent from an incomplete preview. A complete ClassLabel list may say the name is not in that declared set.
+
+**Counts:** if the user names one split and one subset, that pair is fetched. One split in the whole dataset can be used without asking. Several subsets that all have `train` (GLUE is the example) stay ambiguous until the user names both, such as `mnli train`. A reply that is only `train` inherits the previous count question but does not pick a subset. `partial: true`, or frequencies that do not add up to `num_examples`, are not totals. Histogram bins are not class names.
+
+**Cache:** `dataset_evidence` primary key is `(repo_id, evidence_type, subset, split)`. Columns are `source_url`, `revision` (catalog `sha` when present), `fetched_at`, `payload` (jsonb), and `status`. Fresh rows skip HTTPS. A rate limit, timeout, or gated refusal keeps an older successful row and says the live lookup failed. Cache errors do not fail the turn; catalog fields can still be used.
+
+**Prompt boundary:** README excerpts are wrapped as source material. `citation_page()` is the link the model should use. `web/markdown.js` also rewrites a `datasets-server.huggingface.co` href to the viewer page, so a stale model reply still opens a readable page after a browser reload.
+
+**Tests:** `python -m unittest tests.test_enrich -v`. They mock Hugging Face and the planner. They cover a catalog license with no Hub request, a schema that declares `neutral`, cache reuse, partial evidence, switching datasets, discovery still calling Chroma, and clarification ending the turn.
 
 ---
 
@@ -1222,20 +1288,21 @@ If `compare_previous` is chosen but `last_hits` is empty, the graph **falls back
 | `ANSWER_SYSTEM` | string | Grounded recommendation instructions |
 | `PlanDecision` | Pydantic model | `action: clarify\|search\|compare_previous\|focus`, `message`, `search_query`, `focus_repo_ids` |
 | `COMPARE_ANSWER_SYSTEM` | string | Follow-up comparison prompt (rank/trade-offs, no invented columns) |
-| `FOCUS_ANSWER_SYSTEM` | string | Q&A on named datasets only; no comparison framing |
-| `_plan_focus(...)` | function | `resolve_focus_hits`, set `route=answer`, `active_focus` |
+| `FOCUS_ANSWER_SYSTEM` | string | Direct Q&A. The source markdown link must be the Hugging Face page. Unverified labels and counts stay unverified. |
+| `_plan_focus(...)` | function | `resolve_focus_hits`, set `route=enrich`, clear `evidence`, set `active_focus` |
 | `_format_last_hits_for_planner(last_hits)` | function | Repo id list shown to planner for follow-up routing |
-| `AgentState` | TypedDict | Graph state fields |
-| `AgentSettings` | dataclass | `chroma_path`, `top_k`, `openai_model`, `catalog_note`, `verbose_retrieval` |
+| `AgentState` | TypedDict | Graph state fields, including `evidence` |
+| `AgentSettings` | dataclass | `chroma_path`, `top_k`, `openai_model`, evidence freshness/timeout/size, optional `evidence_cache` |
 | `_latest_user_text(messages)` | function | Last `HumanMessage` content |
 | `_conversation_transcript(messages, limit=12)` | function | Plain-text history for planner |
 | `build_agent(settings)` | function | Wires nodes, compiles graph with `MemorySaver` |
 | `planner_structured()` | inner | Cached `ChatOpenAI` + structured output |
 | `answer_llm()` | inner | Cached `ChatOpenAI` for final reply |
-| `plan_node(state)` | node | Invoke planner; clarify → END or set `search_query` |
+| `plan_node(state)` | node | Rules or planner. Always returns `evidence: []`. |
 | `retrieve_node(state)` | node | `semantic_search()` with `settings.top_k` |
-| `answer_node(state)` | node | `hydrate_hits` + `format_hits_for_llm` + answer LLM |
-| `route_after_plan(state)` | router | END, `"answer"`, or `"retrieve"` |
+| `enrich_node(state)` | node | `gather_evidence` for the current hit repo ids |
+| `answer_node(state)` | node | Catalog text plus evidence for those ids, then the answer LLM |
+| `route_after_plan(state)` | router | END, `"answer"`, `"enrich"`, or `"retrieve"` |
 
 ## 22.1b `catalog_agent/focus.py`
 
@@ -1248,12 +1315,13 @@ If `compare_previous` is chosen but `last_hits` is empty, the graph **falls back
 | `detect_focus_repo_ids` | Explicit ids + names from `last_hits` |
 | `repo_ids_from_conversation` | Last explicit id in user history |
 
-**Call chain inside `build_agent` (search path):**
+**Call chain inside `build_agent`:**
 
 ```text
-START → plan_node
-  → route_after_plan → retrieve_node
-  → answer_node → END
+Discovery:  START → plan_node → retrieve_node → answer_node → END
+Focus:      START → plan_node → enrich_node → answer_node → END
+Compare:    START → plan_node → answer_node → END
+Clarify:    START → plan_node → END
 ```
 
 ## 22.2 `catalog_agent/__init__.py`
@@ -1269,9 +1337,9 @@ Re-exports `AgentSettings`, `build_agent`.
 
 Used by **`chat_agent.py`** before `build_agent()` so users do not hit obscure Chroma errors mid-chat.
 
-## 22.4 `catalog_search/hydrate.py` (Phase 3 critical path)
+## 22.4 `catalog_search/hydrate.py` and `catalog_search/enrich.py`
 
-See §11.5 for function table. Depends on `fetch_datasets_by_repo_ids()` in `index_queries.py`.
+Hydration functions are in §11.5. `gather_evidence`, `classify_needs`, and `select_split` are described in §21.8. `fetch_datasets_by_repo_ids()` supplies the catalog row, including `sha`.
 
 ## 22.5 `catalog_db/index_queries.py` — hydration SQL
 
@@ -1313,9 +1381,13 @@ Returns full `description`, `tags`, `downloads`, `likes`, `gated`, etc.
    - OpenAI writes answer citing only those repo IDs.
 8. **`print_assistant`** shows the reply.
 
-**Clarify path example:** User says “hi” → planner `action=clarify` → `AIMessage` “What kind of datasets…” → **END** (no Chroma, no second LLM call).
+**Clarify path example:** User says “hi” → planner `action=clarify` → `AIMessage` “What kind of datasets…” → **END** (no Chroma, no Hugging Face fetch, no second LLM call).
 
-**Focus path example:** User says “What’s the license on luviner/industrial-faults?” → `plan_node` (regex, no planner) → `answer_node` hydrates one Postgres row → **END** (no Chroma).
+**Focus path example:** User says “What is the license for stanfordnlp/imdb?” → `plan_node` (regex, no planner) → `enrich_node` reads the license from Postgres → `answer_node` → **END** (no Chroma, no Hugging Face request).
+
+**Schema path example:** “Does nyu-mll/glue have a neutral label?” → enrich fetches Dataset Viewer `/info` the first time, then reuses `dataset_evidence` while that row is fresh. The source link is `https://huggingface.co/datasets/nyu-mll/glue/viewer`.
+
+**Count path example:** “How many examples are in each class for nyu-mll/glue?” stays unanswered until the user names one subset and one split, such as `mnli train`. “train” alone is still ambiguous because many GLUE subsets have a train split.
 
 ---
 
@@ -1344,9 +1416,10 @@ python scripts/chat_agent.py -m "French NLP corpora" -k 12
 
 **Prerequisites checklist:**
 
-1. Postgres up, `DATABASE_URL` set (hydration).
-2. Chroma built (`build_vector_index.py`).
+1. Postgres up, `DATABASE_URL` set, schema applied (`datasets` and `dataset_evidence`).
+2. Chroma built (`build_vector_index.py`) for discovery.
 3. `OPENAI_API_KEY` set.
+4. Outbound HTTPS for the first README or Viewer lookup on a dataset. A later question inside the freshness window uses the cache.
 
 ---
 
@@ -1354,9 +1427,9 @@ python scripts/chat_agent.py -m "French NLP corpora" -k 12
 
 ## 25.1 Why LangGraph instead of one big prompt?
 
-- Explicit **branching** (clarify vs search).
-- **Testable nodes** (retrieve without answer).
-- **Checkpointed** multi-turn memory.
+- Explicit **branching** (clarify, search, compare, focus).
+- **Testable nodes** (retrieve and enrich can be checked without the answer model).
+- **Checkpointed** multi-turn memory. Evidence is cleared at the start of each turn so a previous dataset's facts do not ride along.
 
 ## 25.2 Why hydrate from Postgres after Chroma?
 
@@ -1373,12 +1446,16 @@ Chroma metadata holds **snippets** (400 chars). Postgres holds **full descriptio
 
 Clarify-only turns: **one** OpenAI call.
 
+A focus turn that already contains `owner/name` skips the planner. It still uses one answer call. The first README or Viewer lookup for that fact is an HTTPS request to Hugging Face. A fresh cache row skips that request. License and gated questions stay on Postgres.
+
 ## 25.4 Limits / honesty
 
 - Recommendations quality ≤ retrieval quality (garbage in → garbage out).
 - Index may be **stale** vs Postgres until rebuild.
 - Model may still **over-explain**; grounding reduces but does not eliminate all errors.
-- No access control for **gated** datasets beyond mentioning `gated` in context.
+- A missing gated flag is **unknown**, not “not gated.”
+- Class names and counts are stated only when the evidence marks them verified. Partial Viewer statistics are not totals.
+- Evidence cache can be stale for up to `EVIDENCE_MAX_AGE_SECONDS`. A failed live fetch may reuse an older successful row and say the lookup failed.
 
 ---
 
@@ -1391,13 +1468,16 @@ Clarify-only turns: **one** OpenAI call.
 | `Agent error: ... connection` | Postgres down / bad `DATABASE_URL` | Start Postgres, fix URL (hydration) |
 | Always clarifies, never searches | Vague prompts | Add domain/modality in your message |
 | Weird dataset suggestions | Weak semantic match | Rephrase; increase `-k`; rebuild index |
-| Answer cites wrong license | Stale or thin metadata | Sync Hub; rebuild index |
+| Answer cites wrong license | Stale catalog metadata | Sync Hub. License answers read Postgres, not Chroma. |
+| Source link opens raw JSON | Browser cached old `markdown.js` | Reload the page. Links should open `huggingface.co/datasets/.../viewer`. |
+| Count question asks again after “train” | Several subsets share that split | Name both, for example `mnli train`. |
+| Enrich says it could not verify a label | Column is a string, or Viewer info is partial | That is expected. A column named `label` does not list its values. |
 
 ---
 
 # 27. Phase 3 self-test questions
 
-21. **What are the three LangGraph nodes?** plan, retrieve, answer.
+21. **What are the LangGraph nodes?** plan, retrieve, enrich, and answer. Discovery uses retrieve. A named dataset uses enrich. Compare-previous skips both and goes to answer.
 22. **When does the graph END without searching?** When planner chooses `action=clarify`.
 23. **What is `PlanDecision`?** Structured planner output: clarify vs search + fields.
 24. **What does `hydrate_hits` do?** Postgres lookup by `repo_id` for Chroma top-k.
@@ -1409,15 +1489,17 @@ Clarify-only turns: **one** OpenAI call.
 30. **After daily Postgres sync, are answers automatically fresher?** Hydration yes for text fields; semantic recall unchanged until Chroma rebuild.
 31. **What is `compare_previous`?** Planner action for follow-ups; reuses `last_hits` instead of a new Chroma query.
 32. **What is `last_hits`?** SearchHit list saved after each answer for the next compare turn.
-33. **When is `retrieve` skipped?** When `route` is `"answer"` (focus or compare_previous).
-34. **What is `focus`?** Q&A on named `repo_id(s)` without Chroma; hits from `last_hits` and/or Postgres.
+33. **When is `retrieve` skipped?** When `route` is `"enrich"` (focus) or `"answer"` (compare_previous), and when the turn clarifies.
+34. **What is `focus`?** Q&A on named `repo_id(s)` without Chroma. Hits come from `last_hits` and/or Postgres, then enrich adds README or Viewer evidence when the question needs it.
 35. **What is `active_focus`?** Repo ids kept in graph state for short follow-up questions.
+36. **Where are README and Viewer responses stored?** PostgreSQL `dataset_evidence`, keyed by dataset, evidence type, subset, and split.
+37. **What URL should a source link open?** A `huggingface.co/datasets/...` page. Schema and statistics use the viewer path. The Dataset Viewer API URL is not the link shown to the user.
 
 ---
 
 ## Final 30-second explanation (practice saying this aloud)
 
-> “I built a four-stage Hugging Face dataset discovery assistant. Phase 1 synced public dataset metadata into PostgreSQL with upsert and sync-run tracking. Phase 2 embedded eligible described datasets with local MiniLM into Chroma for semantic search. Phase 3 is a LangGraph agent: plan chooses clarify, search, compare previous results, or focus on named datasets; Chroma runs only on new search; PostgreSQL hydrates metadata; OpenAI writes grounded replies. Phase 4 is FastAPI plus a chat-only web UI using the same agent; `/api/search` remains for direct semantic search. PostgreSQL is the source of truth for facts, Chroma is the semantic index, and the LLM only explains what’s in context.”
+> “I built a four-stage Hugging Face dataset discovery assistant. Phase 1 synced public dataset metadata into PostgreSQL with upsert and sync-run tracking. Phase 2 embedded eligible described datasets with local MiniLM into Chroma for semantic search. Phase 3 is a LangGraph agent: plan chooses clarify, search, compare previous results, or focus on named datasets. Chroma runs only on a new search. Focus runs enrich, which reads license and access from Postgres and fetches a README or Dataset Viewer facts when the cache is missing or stale. OpenAI writes a reply from that context, and the source link opens a Hugging Face page. Phase 4 is FastAPI plus a chat-only web UI using the same agent. PostgreSQL is the source of truth for catalog facts, Chroma is the semantic index, and the model only explains what the current turn's evidence supports.”
 
 ---
 
@@ -1476,7 +1558,7 @@ python scripts/run_web.py
 | `catalog_api/messages.py` | Extract last assistant message from LangChain list |
 | `web/app.js` | Chat form, `/api/chat`, health, theme, starter chips |
 | `web/datasets.js` | Legacy helpers (not used by chat-only `index.html`) |
-| `web/markdown.js` | Safe subset markdown for assistant replies |
+| `web/markdown.js` | Safe subset markdown. Rewrites a Dataset Viewer API link to the Hugging Face viewer page, and a README resolve URL to the blob page. |
 | `web/chat-format.js` | Strip JSON-ish noise, fix bold glitches |
 | `web/styles.css` | Chat-only layout; `[data-theme="light"]` / `[data-theme="dark"]` |
 | `scripts/run_web.py` | Uvicorn |
@@ -1488,7 +1570,7 @@ python scripts/run_web.py
 31. **Does `/api/search` call OpenAI?** No — only MiniLM + Chroma locally.
 32. **Where is conversation memory stored in the browser?** `sessionStorage` thread id for `/api/chat`.
 33. **Does the current page show dataset cards?** No — chat-only UI; hits may be returned in the API JSON but are not rendered as a grid.
-34. **How do discovery and focus work in the browser?** Same as CLI: messages to `/api/chat`; agent runs plan → optional retrieve → answer.
+34. **How do discovery and focus work in the browser?** Same as the CLI. Messages go to `/api/chat`. Discovery is plan → retrieve → answer. A named dataset is plan → enrich → answer. Compare-previous skips retrieve and enrich. The source link opens a Hugging Face page.
 35. **How do light and dark mode work?** `data-theme` on `<html>`; CSS variables per theme.
 
 ---

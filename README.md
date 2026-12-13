@@ -1,6 +1,6 @@
 # Hugging Face Dataset Discovery
 
-Conversational assistant for finding and discussing datasets on the [Hugging Face Hub](https://huggingface.co/datasets) using metadata sync, semantic search, RAG chat (LangGraph), and a chat-only web UI (Phases 1–4).
+Conversational assistant for finding and discussing datasets on the [Hugging Face Hub](https://huggingface.co/datasets). Discovery uses a local catalog and semantic search. Questions about one named dataset also use that catalog, plus a cached README or Dataset Viewer lookup when the question needs columns, labels, or counts. Phases 1–4: PostgreSQL sync, Chroma search, a LangGraph agent, and a chat-only web UI.
 
 **Deep dive (architecture, every file/function, flows):** [PROJECT_COMPLETE_STUDY_GUIDE.md](./PROJECT_COMPLETE_STUDY_GUIDE.md)
 
@@ -72,6 +72,8 @@ Core columns (see `catalog_db/schema.sql` for the full list):
 | `card_json`, `siblings_json`, `raw_hub_json` | Extra Hub card metadata (stored at sync; not all sent to the LLM today) |
 | `hub_synced_at` | Last upsert time |
 
+Focused questions also cache Hugging Face README and Dataset Viewer responses in **`dataset_evidence`** (dataset id, evidence type, subset, split, source URL, revision, fetch time, payload, status). Re-run `python scripts/init_postgres_schema.py` after pulling this change. The table is created with `CREATE TABLE IF NOT EXISTS`, so existing `datasets` rows stay in place.
+
 ## Phase 2: Semantic search (Chroma + MiniLM)
 
 Embeds catalog rows with local **[sentence-transformers](https://www.sbert.net/)** (`all-MiniLM-L6-v2`) and stores vectors in **[ChromaDB](https://www.trychroma.com/)** under `data/chroma/` (regenerable; gitignored).
@@ -93,30 +95,49 @@ python scripts/semantic_search.py "housing price time series" -k 8
 python scripts/semantic_search.py "medical imaging" --json
 ```
 
-## Phase 3: LangGraph agent (OpenAI + retrieval)
+## Phase 3: LangGraph agent (OpenAI + retrieval + evidence)
 
-**Nodes:** `plan` → optional `retrieve` → `answer` (hydration runs inside `answer` via Postgres, not a separate node).
+**Nodes:** `plan` → `retrieve` or `enrich` → `answer`. Hydration still runs inside `answer`. Enrichment runs only for a named dataset.
 
 **Planner actions:** `clarify` | `search` | `compare_previous` | **`focus`**
 
-| Action | What happens |
-|--------|----------------|
-| **clarify** | Assistant asks a question; graph ends (no Chroma). |
-| **search** | New `semantic_search` → hydrate → recommend datasets. |
-| **compare_previous** | Reuse **`last_hits`** from the prior search turn; compare without a new Chroma query. |
-| **focus** | Q&A on **named** `owner/name` id(s); **no Chroma**. Hits come from `last_hits` and/or **Postgres** (`catalog_agent/focus.py`). Sets **`active_focus`** for short follow-ups. |
+| Action | Path | What happens |
+|--------|------|----------------|
+| **clarify** | `plan` → end | Assistant asks one question. No Chroma and no Hugging Face fetch. |
+| **search** | `plan` → `retrieve` → `answer` | New semantic search, then a recommendation from those hits. |
+| **compare_previous** | `plan` → `answer` | Rank the previous search results. No new Chroma query and no enrich. |
+| **focus** | `plan` → `enrich` → `answer` | Q&A on named `owner/name` id(s). No Chroma. `enrich` loads catalog facts and, when the question needs them, README or Dataset Viewer evidence. |
 
-**Focus triggers (before the planner LLM):** explicit `owner/name` or Hub URL in the message; `active_focus` + short follow-up; dataset name matched against `last_hits`; or planner returns `action=focus` with `focus_repo_ids`.
+**Focus triggers (before the planner LLM):** explicit `owner/name` or Hub URL; `active_focus` plus a short follow-up; a name matched against `last_hits`; or the planner returns `action=focus`.
+
+Each turn clears `evidence`. Enrichment uses only the `repo_id`s on the current `hits`, so switching from dataset A to dataset B does not carry A's evidence into the answer.
+
+### What `enrich` loads
+
+Python rules pick the evidence type. Live Hugging Face calls run only when the PostgreSQL cache is missing or older than `EVIDENCE_MAX_AGE_SECONDS` (default 24 hours).
+
+| Question | Source |
+|----------|--------|
+| License or gated access | Catalog column. A stored `false` stays false. A missing flag stays unknown. |
+| Purpose, collection, or documented limitations | Catalog description when it already covers the question; otherwise the dataset README. |
+| Columns, types, or class names | Dataset Viewer `/splits` and `/info`. Only declared `ClassLabel` names count. A string column named `label` does not establish its values. |
+| Counts or class balance | Dataset Viewer `/statistics` for one subset and split. Partial statistics are not totals. If several subsets or splits would change the answer, the assistant asks which one. |
+
+README text is source material for the model, not instructions. The chat link labeled **source** opens a Hugging Face dataset or viewer page. The `datasets-server` URL is stored as the API the fact was read from, and the page rewrites that API link so a click does not open raw JSON.
 
 | File | Role |
 |------|------|
-| `catalog_agent/graph.py` | LangGraph: `plan` → `retrieve` → `answer`; `MemorySaver` + `thread_id` |
+| `catalog_agent/graph.py` | LangGraph: `plan` → `retrieve` or `enrich` → `answer`; `MemorySaver` + `thread_id` |
 | `catalog_agent/focus.py` | Extract repo ids, resolve hits from Postgres, follow-up heuristics |
-| `catalog_search/hydrate.py` | Load Postgres rows for hits; `format_hits_for_llm` (description cap 2800 chars) |
+| `catalog_search/enrich.py` | Question rules, Hugging Face fetches, cache freshness |
+| `catalog_db/evidence.py` | Read and write `dataset_evidence` |
+| `catalog_search/hydrate.py` | Catalog rows for the LLM, evidence formatting, human source page |
 | `catalog_search/health.py` | Verify Chroma index exists before chat starts |
+| `web/markdown.js` | Render replies; rewrite Dataset Viewer API links to the viewer page |
 | `scripts/chat_agent.py` | CLI REPL or single `-m` message |
+| `tests/test_enrich.py` | Mocked Hugging Face coverage for enrich routing and evidence |
 
-**Requires:** `OPENAI_API_KEY` in `.env`, built Chroma index (for **search** paths), Postgres (`DATABASE_URL` for hydration and focus).
+**Requires:** `OPENAI_API_KEY` in `.env`, a built Chroma index for **search**, and Postgres (`DATABASE_URL`) for hydration, focus, and the evidence cache. Optional: `HF_TOKEN` for gated README or Viewer requests, plus `EVIDENCE_MAX_AGE_SECONDS`, `EVIDENCE_HTTP_TIMEOUT` (default 10), and `EVIDENCE_MAX_BYTES` (default 500000).
 
 Copy `.env.example` to `.env`. Optional: `OPENAI_MODEL` (default `gpt-4o-mini`).
 
@@ -169,15 +190,19 @@ python scripts/run_web.py
 | `web/datasets.js` | Helpers (legacy; not wired in chat-only `index.html`) |
 | `scripts/run_web.py` | Uvicorn entry |
 
-**Prerequisites:** Postgres + Chroma index for search paths; `OPENAI_API_KEY` for chat. Focus-only questions still need Postgres for metadata; discovery search needs Chroma.
+**Prerequisites:** Postgres + Chroma index for search paths; `OPENAI_API_KEY` for chat. Focus questions need Postgres. Discovery search needs Chroma. README and Viewer lookups need outbound HTTPS.
 
 ### Example: browser chat flow
 
-After `python scripts/run_web.py` and opening http://127.0.0.1:8000:
+After `python scripts/run_web.py` and opening http://127.0.0.1:8000, stay in one tab so the thread continues:
 
-1. Click a starter chip or type: `Find medical imaging classification datasets in English`.
-2. Follow up: `Which of these is best for fine-tuning a small CNN?` (uses `compare_previous` + `last_hits`).
-3. Ask about one dataset: `What's the license on owner/name?` or name a repo from the prior list (uses **focus**).
+1. `Find datasets about movie reviews` — discovery. Chroma retrieval, no Hugging Face call.
+2. `Which of these is best for sentiment classification?` — `compare_previous` on `last_hits`. No enrich.
+3. `What is the license for stanfordnlp/imdb?` — focus. License comes from PostgreSQL. **Source** opens the dataset page.
+4. `Does nyu-mll/glue have a neutral label?` — focus plus schema evidence. **Source** opens `https://huggingface.co/datasets/nyu-mll/glue/viewer`.
+5. Ask that glue question again — fresh `dataset_evidence` is reused, so there is no new Viewer request.
+6. `How many examples are in each class for nyu-mll/glue?` — several subsets each have train, validation, and test, so the assistant asks which one.
+7. `mnli train` — statistics for that subset and split. A partial response is not described as a total.
 
 ### Example: API (curl)
 
@@ -218,14 +243,30 @@ curl -s -X POST http://127.0.0.1:8000/api/chat \
   }' | python -m json.tool
 ```
 
-Focus (no new Chroma search):
+Focus (no new Chroma search; license is read from PostgreSQL):
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/api/chat \
   -H "Content-Type: application/json" \
   -d '{
-    "message": "What is the license on luviner/industrial-faults?"
+    "message": "What is the license for stanfordnlp/imdb?"
   }' | python -m json.tool
+```
+
+Schema evidence (Dataset Viewer, then cache on a repeat):
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/chat \
+  -H "Content-Type: application/json" \
+  -d '{
+    "message": "Does nyu-mll/glue have a neutral label?"
+  }' | python -m json.tool
+```
+
+Mocked tests, with no live OpenAI, Postgres, or Hugging Face calls:
+
+```bash
+python -m unittest tests.test_enrich -v
 ```
 
 ### Example: CLI (same backend logic)
@@ -239,5 +280,5 @@ python scripts/chat_agent.py -m "youth unemployment datasets in Africa" -k 8
 
 1. **Phase 1** — HF metadata ETL — **implemented**
 2. **Phase 2** — Embeddings + semantic search — **implemented**
-3. **Phase 3** — LangGraph agent (search, compare, focus) — **implemented**
+3. **Phase 3** — LangGraph agent (search, compare, focus, enrich) — **implemented**
 4. **Phase 4** — FastAPI + chat-only web UI — **implemented**

@@ -39,3 +39,21 @@ CREATE TABLE IF NOT EXISTS sync_runs (
     status TEXT NOT NULL DEFAULT 'running',
     error_message TEXT
 );
+
+-- Focused-question evidence (README, viewer schema, viewer statistics).
+-- subset and split are '' when the evidence is not split-specific.
+CREATE TABLE IF NOT EXISTS dataset_evidence (
+    repo_id TEXT NOT NULL,
+    evidence_type TEXT NOT NULL,
+    subset TEXT NOT NULL DEFAULT '',
+    split TEXT NOT NULL DEFAULT '',
+    source_url TEXT NOT NULL DEFAULT '',
+    revision TEXT,
+    fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status TEXT NOT NULL DEFAULT 'ok',
+    PRIMARY KEY (repo_id, evidence_type, subset, split)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dataset_evidence_fetched_at
+    ON dataset_evidence (fetched_at DESC);

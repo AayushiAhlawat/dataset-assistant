@@ -37,6 +37,7 @@ SELECT
     downloads,
     likes,
     gated,
+    sha,
     tags::text AS tags
 FROM datasets
 WHERE repo_id = ANY(%(repo_ids)s)

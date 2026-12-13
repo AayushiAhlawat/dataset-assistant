@@ -8,15 +8,49 @@ function escapeHtml(text) {
     .replace(/"/g, "&quot;");
 }
 
+function humanSourceUrl(href) {
+  const raw = String(href).replace(/&amp;/g, "&");
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return href;
+  }
+  if (parsed.hostname === "datasets-server.huggingface.co") {
+    const dataset = parsed.searchParams.get("dataset");
+    if (!dataset) return href;
+    const repo = dataset
+      .split("/")
+      .map((part) => encodeURIComponent(part))
+      .join("/");
+    let page = `https://huggingface.co/datasets/${repo}/viewer`;
+    const config = parsed.searchParams.get("config");
+    const split = parsed.searchParams.get("split");
+    if (config && split && parsed.pathname.replace(/\/$/, "") === "/statistics") {
+      page += `/${encodeURIComponent(config)}/${encodeURIComponent(split)}`;
+    }
+    return page.replace(/&/g, "&amp;");
+  }
+  if (
+    parsed.hostname === "huggingface.co" &&
+    /\/datasets\/.+\/resolve\/[^/]+\/README\.md$/i.test(parsed.pathname)
+  ) {
+    return raw.replace("/resolve/", "/blob/").replace(/&/g, "&amp;");
+  }
+  return href;
+}
+
+function linkHtml(label, href) {
+  return `<a href="${humanSourceUrl(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+}
+
 function inlineFormat(escaped) {
   let s = escaped;
-  s = s.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, label, href) =>
+    linkHtml(label, href)
   );
-  s = s.replace(
-    /(^|[\s(])((https?:\/\/)[^\s<)\]]+)/g,
-    '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>'
+  s = s.replace(/(^|[\s(])((https?:\/\/)[^\s<)\]]+)/g, (_, prefix, href) =>
+    `${prefix}${linkHtml(humanSourceUrl(href), href)}`
   );
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/`([^`]+)`/g, "<code>$1</code>");

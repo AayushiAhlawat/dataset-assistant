@@ -1,4 +1,4 @@
-import { renderMarkdown } from "./markdown.js";
+import { renderMarkdown } from "./markdown.js?v=2";
 import { humanizeReply } from "./chat-format.js";
 
 const THREAD_KEY = "hf_dataset_assistant_thread_id";
