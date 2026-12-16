@@ -24,3 +24,45 @@ jobs:
 
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
+
+
+
+  deploy:
+    name: Deploy to EC2
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Authenticate to AWS
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::674876204737:role/dataset-assistant-github-deploy
+          aws-region: us-east-2
+
+      - name: Deploy the tested commit
+        env:
+          INSTANCE_ID: i-0e55d78285f94e7e8
+        run: |
+          command_id=$(aws ssm send-command \
+            --document-name DatasetAssistantDeploy \
+            --instance-ids "$INSTANCE_ID" \
+            --parameters "CommitSha=$GITHUB_SHA" \
+            --query 'Command.CommandId' \
+            --output text)
+
+          result=0
+          aws ssm wait command-executed \
+            --command-id "$command_id" \
+            --instance-id "$INSTANCE_ID" || result=$?
+
+          aws ssm get-command-invocation \
+            --command-id "$command_id" \
+            --instance-id "$INSTANCE_ID" \
+            --query '{Status:Status,Output:StandardOutputContent,Error:StandardErrorContent}' \
+            --output json
+
+          exit "$result"
